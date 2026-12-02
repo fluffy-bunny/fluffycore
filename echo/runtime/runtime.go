@@ -46,6 +46,7 @@ type (
 		configOptions *fluffycore_contracts_runtime.ConfigOptions
 		waitChannel   chan os.Signal
 		cancel        context.CancelFunc
+		prettyLog     bool
 	}
 )
 
@@ -94,6 +95,7 @@ func (s *Runtime) phase1() error {
 			prettyLog = b
 		}
 	}
+	s.prettyLog = prettyLog
 	if prettyLog {
 		log.Logger = log.Output(zerolog.ConsoleWriter{Out: os.Stderr})
 	}
@@ -207,11 +209,13 @@ func (s *Runtime) phase3() error {
 	scopedContainer := scope.Container()
 	descriptors := scopedContainer.GetDescriptors()
 
+	// With PRETTY_LOG (local development) the handlers are a readable table on stdout. Otherwise
+	// they are one JSON line, not a table that log collectors split into a plain-text entry per row.
 	t := table.NewWriter()
 	t.SetTitle("Handler Definitions")
 	t.SetOutputMirror(os.Stdout)
 	t.AppendHeader(table.Row{"Verbs", "Path"})
-
+	handlers := zerolog.Arr()
 	for _, descriptor := range descriptors {
 		found := false
 		for _, serviceType := range descriptor.ImplementedInterfaceTypes {
@@ -236,8 +240,15 @@ func (s *Runtime) phase3() error {
 		path, _ := metaData["path"].(string)
 
 		t.AppendRow([]interface{}{verbBldr.String(), string(path)})
+		handlers.Dict(zerolog.Dict().
+			Str("verbs", verbBldr.String()).
+			Str("path", path))
 	}
-	t.Render()
+	if s.prettyLog {
+		t.Render()
+	} else {
+		log.Info().Array("handlers", handlers).Msg("Handler definitions")
+	}
 	return nil
 }
 func (s *Runtime) finalPhase() error {
@@ -304,10 +315,8 @@ func (s *Runtime) finalPhase() error {
 	}
 	asyncResponse := response
 	err = asyncResponse.Error
-	fmt.Println(asyncResponse.Message)
-	if asyncResponse.Error != nil {
-		fmt.Printf("Error: %v\n", err)
-	}
+	// A failed Start is already logged at error where it happens.
+	log.Info().Msg(asyncResponse.Message)
 	return err
 }
 
