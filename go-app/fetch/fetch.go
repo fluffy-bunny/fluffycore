@@ -129,20 +129,27 @@ func FetchData(ctx context.Context, input *CallInput, output *Response) bool {
 	}
 	log.Debug().Str("responseBody", *out).Int("responseCode", code).Msg("FetchData: fetch successful")
 
-	// Read again and associate fields.
-	r := strings.NewReader(*out)
-
-	// Unmarshal the raw string to []byte stream JSON to the interface map.
-	if err := json.NewDecoder(r).Decode(&output); err != nil {
+	if err := decodeResponse(*out, code, output); err != nil {
 		log.Error().Err(err).Msg("FetchData: decode error")
 		return false
 	}
 	log.Debug().Interface("output", output).Msg("FetchData: output")
+	return true
+}
 
+// decodeResponse decodes body into the caller's existing output (so its Data pointer is
+// used) and assigns the HTTP status code. It used to decode into &output (a **Response): a
+// JSON null body set the local pointer to nil and the code assignment panicked; and a decode
+// error never reached output.Error.
+func decodeResponse(body string, code int, output *Response) error {
+	err := json.NewDecoder(strings.NewReader(body)).Decode(output)
 	// Assign the HTTP response code.
 	output.Code = code
-
-	return true
+	if err != nil {
+		output.Error = fmt.Errorf("failed to decode response: %w", err)
+		return output.Error
+	}
+	return nil
 }
 
 type WrappedResonseT[T any] struct {

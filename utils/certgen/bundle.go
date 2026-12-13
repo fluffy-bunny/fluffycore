@@ -31,7 +31,8 @@ type BundleOptions struct {
 	ClientURIs []string
 	Org        string
 	// ValidFor is the leaf certificates' validity period; the CA is valid 5x
-	// as long. Defaults to 90 days when <= 0.
+	// as long. Defaults to 90 days when 0; a negative value is rejected by
+	// NewBundle (it used to be silently replaced by the default).
 	ValidFor time.Duration
 }
 
@@ -52,7 +53,10 @@ var bundleFileNames = []string{"ca.pem", "ca-key.pem", "server-cert.pem", "serve
 // per opts.
 func NewBundle(opts BundleOptions) (*Bundle, error) {
 	validFor := opts.ValidFor
-	if validFor <= 0 {
+	if validFor < 0 {
+		return nil, fmt.Errorf("certgen: ValidFor must not be negative (got %s); use 0 for the 90-day default", validFor)
+	}
+	if validFor == 0 {
 		validFor = 90 * 24 * time.Hour
 	}
 
@@ -122,6 +126,13 @@ func (b *Bundle) WriteFiles(dir string, force bool) error {
 	}
 	for _, name := range bundleFileNames {
 		path := filepath.Join(dir, name)
+		// os.WriteFile only applies the mode when it creates the file, so with force=true
+		// an existing world-readable ca-key.pem stayed 0644. Tighten an existing file
+		// BEFORE writing so the new key is never readable under the old mode. (On Windows
+		// Chmod only toggles the read-only bit, so this is effectively a no-op there.)
+		if err := os.Chmod(path, 0o600); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("certgen: chmod %s: %w", path, err)
+		}
 		if err := os.WriteFile(path, writes[name], 0o600); err != nil {
 			return fmt.Errorf("certgen: write %s: %w", path, err)
 		}

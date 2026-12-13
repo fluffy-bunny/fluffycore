@@ -36,6 +36,7 @@ func TestAddValidators_IssuersSharingOneJWKSURL(t *testing.T) {
 	})
 	_validatorsOnce = sync.Once{}
 	_validators = nil
+	freshJWKSURL(t, idp.jwksURL())
 
 	configs := &fluffycore_contracts_middleware_auth_jwt.IssuerConfigs{
 		IssuerConfigs: []*fluffycore_contracts_middleware_auth_jwt.IssuerConfig{

@@ -48,10 +48,8 @@ func TestHasReturnType_TypeMismatch(t *testing.T) {
 }
 
 func TestHasReturnType_NilValue(t *testing.T) {
-	// nil causes a panic in reflect.TypeOf — verify the function panics
-	require.Panics(t, func() {
-		HasReturnType[error](nil)
-	})
+	// nil used to nil-dereference the reflect.Type; it is now simply not a function.
+	require.False(t, HasReturnType[error](nil))
 }
 
 func TestHasReturnType_MultiReturn_LastIsString(t *testing.T) {

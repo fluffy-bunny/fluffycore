@@ -117,6 +117,7 @@ func withIdPRoot(t *testing.T, idp *fakeIdP, minRefresh time.Duration) di.Contai
 	})
 	_validatorsOnce = sync.Once{}
 	_validators = nil
+	freshJWKSURL(t, idp.jwksURL())
 
 	b := di.Builder()
 	fluffycore_services_common.AddCommonServices(b)
@@ -126,6 +127,40 @@ func withIdPRoot(t *testing.T, idp *fakeIdP, minRefresh time.Duration) di.Contai
 		},
 	})
 	return b.Build()
+}
+
+// freshJWKSURL drops the package-level state kept for jwksURL -- its jwkfetch cache
+// registration (with any keys fetched) and its refresh gate -- now and again when the test
+// ends. Both are keyed by URL and outlive the test, and test IdPs listen on ephemeral
+// 127.0.0.1 ports that a later test (or a later -count iteration) can be given again; that
+// test would otherwise start with the earlier one's cached keys, or its gate stamp from a
+// failed fetch, and AddValidators would not even register the URL afresh. Call it before
+// AddValidators.
+func freshJWKSURL(t *testing.T, jwksURL string) {
+	t.Helper()
+	forget := func() {
+		if _cache.IsRegistered(context.Background(), jwksURL) {
+			_ = _cache.Unregister(context.Background(), jwksURL)
+		}
+		_jwksRefreshGates.Delete(jwksURL)
+	}
+	forget()
+	t.Cleanup(forget)
+}
+
+// expireRefreshGate puts jwksURL's refresh gate in the "interval has elapsed" state. The first
+// request's key load either waits for the background fetch Register started (gate untouched)
+// or, if that fetch isn't in flight at that instant, fetches itself and stamps the gate
+// ("first load"). Which one runs is a race, so a test that relies on the next unknown kid
+// being allowed a refresh must call this first.
+func expireRefreshGate(t *testing.T, jwksURL string) {
+	t.Helper()
+	v, ok := _jwksRefreshGates.Load(jwksURL)
+	require.True(t, ok, "no refresh gate for %s yet", jwksURL)
+	gate := v.(*jwksRefreshGate)
+	gate.mu.Lock()
+	gate.last = time.Time{}
+	gate.mu.Unlock()
 }
 
 func callWithToken(interceptor grpc.UnaryServerInterceptor, token string) (reached bool, err error) {
@@ -179,6 +214,9 @@ func TestJWKS_KeyRolloverPickedUpImmediately(t *testing.T) {
 	reached, err := callWithToken(interceptor, signedToken(t, idp.issuer(), oldKey))
 	require.NoError(t, err)
 	require.True(t, reached)
+	// The first load may itself have stamped the gate (see expireRefreshGate); this test is
+	// about the refresh a rollover gets once no other refresh is holding the gate.
+	expireRefreshGate(t, idp.jwksURL())
 
 	newKey := newSigningKey(t, "new")
 	idp.publish(t, newKey)

@@ -168,6 +168,43 @@ func TestNATS_PanickingHandlerStillResponds(t *testing.T) {
 	require.Less(t, time.Since(start), 3*time.Second, "must answer, not time out")
 }
 
+// Shutdown used to close the connection right after Stop, cutting off in-flight requests
+// before they could reply. It now drains first.
+func TestNATS_ShutdownLetsInFlightRequestReply(t *testing.T) {
+	serviceConn := natsConn(t)
+	clientConn := natsConn(t)
+	svc, err := micro.AddService(serviceConn, micro.Config{Name: "fluffydrain", Version: "0.0.1"})
+	require.NoError(t, err)
+	started := make(chan struct{})
+	require.NoError(t, svc.AddEndpoint("slow", micro.HandlerFunc(func(req micro.Request) {
+		close(started)
+		time.Sleep(300 * time.Millisecond)
+		_ = req.Respond([]byte("done"))
+	}), micro.WithEndpointSubject("fluffydrain.slow")))
+	require.NoError(t, serviceConn.Flush())
+
+	container := NewNATSMicroServicesContainer(serviceConn, nil)
+	container.natsMicroServices = []micro.Service{svc}
+	container.registered = true
+
+	type result struct {
+		msg *nats.Msg
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		msg, err := clientConn.Request("fluffydrain.slow", []byte("x"), 5*time.Second)
+		done <- result{msg, err}
+	}()
+	<-started
+	require.NoError(t, container.Shutdown(context.Background()))
+	require.True(t, serviceConn.IsClosed())
+	r := <-done
+	require.NoError(t, r.err)
+	require.Equal(t, "done", string(r.msg.Data))
+	require.NoError(t, container.Shutdown(context.Background()), "second Shutdown is a no-op")
+}
+
 // Nobody is listening: that is Unavailable, not Unknown.
 func TestNATS_NoRespondersIsUnavailable(t *testing.T) {
 	nc := natsConn(t)

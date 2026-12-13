@@ -1,6 +1,7 @@
 package SayHelloAuth
 
 import (
+	"errors"
 	"fmt"
 
 	di "github.com/fluffy-bunny/fluffy-dozm-di"
@@ -17,6 +18,8 @@ import (
 const use = "sayhelloauth"
 
 var printer = cobra_utils.NewPrinter()
+
+var errNoGreeterClient = errors.New("sayhelloauth: could not create the Greeter NATS micro client (is the NATS connection configured and up?)")
 var (
 	vinInput string
 )
@@ -50,6 +53,10 @@ func Init(parentCmd *cobra.Command) {
 			ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token.AccessToken)
 
 			greeterClient := serviceNATSMicroClientAccessor.GetGreeterNATSMicroClient()
+			if greeterClient == nil {
+				// The accessor returns nil when it cannot create the NATS micro client.
+				return errNoGreeterClient
+			}
 			helloReply, err := greeterClient.SayHelloAuth(ctx,
 				&proto_hellowworld_models.HelloRequest{
 					Name: "Toyota",

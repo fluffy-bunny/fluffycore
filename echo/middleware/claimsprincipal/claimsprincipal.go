@@ -2,6 +2,7 @@ package claimsprincipal
 
 import (
 	"net/http"
+	"net/url"
 
 	di "github.com/fluffy-bunny/fluffy-dozm-di"
 	contracts_core_claimsprincipal "github.com/fluffy-bunny/fluffycore/contracts/common"
@@ -58,12 +59,17 @@ func FinalAuthVerificationMiddlewareUsingClaimsMap(entrypointClaimsMap map[strin
 					if !core_utils.IsNil(elem) {
 						directive, ok := elem.MetaData["onUnauthenticated"]
 						if ok && directive == "login" {
-							return c.Redirect(http.StatusFound, "/login?redirect_url="+c.Request().URL.String())
+							return c.Redirect(http.StatusFound, "/login?redirect_url="+url.QueryEscape(c.Request().URL.String()))
 						}
 						return c.String(http.StatusUnauthorized, http.StatusText(http.StatusUnauthorized))
 					}
 				}
 				return c.Redirect(http.StatusFound, "/unauthorized")
+			}
+			// A nil entry or a nil ClaimsConfig must deny (never allow, never panic).
+			if core_utils.IsNil(elem) || elem.ClaimsConfig == nil {
+				subLogger.Debug().Msg("entrypoint has no ClaimsConfig; denying")
+				return permissionDeniedFunc()
 			}
 			if !middleware_claimsprincipal.Validate(&subLogger, elem.ClaimsConfig, claimsPrincipal) {
 				subLogger.Debug().Msg("ClaimsConfig validation failed")

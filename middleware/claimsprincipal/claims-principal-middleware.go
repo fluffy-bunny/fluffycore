@@ -2,6 +2,7 @@ package claimsprincipal
 
 import (
 	"context"
+	"reflect"
 
 	di "github.com/fluffy-bunny/fluffy-dozm-di"
 	claimsprincipalContracts "github.com/fluffy-bunny/fluffycore/contracts/common"
@@ -143,12 +144,39 @@ func authorize(ctx context.Context, fullMethod string,
 			Msg("no request-scoped IClaimsPrincipal (is dicontext registered before the auth gate?); evaluating with no claims")
 		claimsPrincipal = services_claimfact.NewIClaimsPrincipal()
 	}
-	if !elem.GetClaimsAST().Validate(claimsPrincipal) {
+	// A typed-nil entry, or an entry with no ClaimsAST (e.g. an EntryPointConfig whose
+	// ClaimsAST is nil: a non-nil interface over a nil pointer), used to panic in Validate.
+	// It is a misconfiguration, and it fails closed: deny, never allow.
+	if isNilInterface(elem) {
+		zerolog.Ctx(ctx).Error().Str("FullMethod", fullMethod).Msg("entrypoint config is nil; permission denied")
+		return status.Error(codes.PermissionDenied, "permission denied")
+	}
+	claimsAST := elem.GetClaimsAST()
+	if isNilInterface(claimsAST) {
+		zerolog.Ctx(ctx).Error().Str("FullMethod", fullMethod).Msg("entrypoint config has no ClaimsAST; permission denied")
+		return status.Error(codes.PermissionDenied, "permission denied")
+	}
+	if !claimsAST.Validate(claimsPrincipal) {
 		zerolog.Ctx(ctx).Debug().Str("FullMethod", fullMethod).Msg("ClaimsConfig validation failed; permission denied")
 		return status.Error(codes.PermissionDenied, "permission denied")
 	}
 	return nil
 }
+
+// isNilInterface reports whether v is nil or a non-nil interface holding a nil pointer
+// (or other nil-able kind).
+func isNilInterface(v interface{}) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
+}
+
 func FinalAuthVerificationMiddlewareNilVerification() grpc.UnaryServerInterceptor {
 	log.Info().Msg("FinalAuthVerificationMiddlewareNilVerification")
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {

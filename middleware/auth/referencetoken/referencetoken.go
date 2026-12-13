@@ -52,6 +52,7 @@ import (
 	fluffycore_contracts_common "github.com/fluffy-bunny/fluffycore/contracts/common"
 	fluffycore_contracts_middleware_auth_referencetoken "github.com/fluffy-bunny/fluffycore/contracts/middleware/auth/referencetoken"
 	fluffycore_middleware "github.com/fluffy-bunny/fluffycore/middleware"
+	authstate "github.com/fluffy-bunny/fluffycore/middleware/auth/internal/authstate"
 	dicontext "github.com/fluffy-bunny/fluffycore/middleware/dicontext"
 	fluffycore_services_common_claimsprincipal "github.com/fluffy-bunny/fluffycore/services/common/claimsprincipal"
 	fluffycore_wellknown "github.com/fluffy-bunny/fluffycore/wellknown"
@@ -368,13 +369,19 @@ func UnaryServerInterceptor(rootContainer di.Container, next grpc.UnaryServerInt
 			return handler(out.ctx, req)
 		case outcomeDelegateToJWT:
 			capture := &jwtClaimsCapture{}
-			resp, err := next(out.ctx, req, info, func(ctx context.Context, req interface{}) (interface{}, error) {
+			jwtCtx, tracker := authstate.WithTracker(out.ctx)
+			resp, err := next(jwtCtx, req, info, func(ctx context.Context, req interface{}) (interface{}, error) {
 				capture.capture(out.claimsPrincipal)
 				return handler(ctx, req)
 			})
 			// Cache whenever the JWT validated (the handoff happened), even if the handler
 			// then failed: the token's resolution doesn't depend on the handler's outcome.
-			e.cacheResolvedClaims(out.cacheKey, out.claimsToCache(capture), out.ttl)
+			// But not when the JWT interceptor let the request through as anonymous (built
+			// WithAnonymousOnFailure and validation failed, perhaps only transiently): caching
+			// that would run every later request with this token as anonymous for the TTL.
+			if !tracker.Anonymous() {
+				e.cacheResolvedClaims(out.cacheKey, out.claimsToCache(capture), out.ttl)
+			}
 			return resp, err
 		default:
 			return nil, status.Error(codes.Internal, "referencetoken middleware: unhandled outcome")
@@ -399,14 +406,17 @@ func StreamServerInterceptor(rootContainer di.Container, next grpc.StreamServerI
 			sw.SetContext(out.ctx)
 			return handler(srv, sw)
 		case outcomeDelegateToJWT:
+			jwtCtx, tracker := authstate.WithTracker(out.ctx)
 			sw := fluffycore_middleware.NewStreamContextWrapper(ss)
-			sw.SetContext(out.ctx)
+			sw.SetContext(jwtCtx)
 			capture := &jwtClaimsCapture{}
 			err := next(srv, sw, info, func(srv interface{}, stream grpc.ServerStream) error {
 				capture.capture(out.claimsPrincipal)
 				// Cache at handoff: a stream can run for a long time, and the claims are
-				// already known here.
-				e.cacheResolvedClaims(out.cacheKey, out.claimsToCache(capture), out.ttl)
+				// already known here. Never cache an anonymous fallback (see the unary path).
+				if !tracker.Anonymous() {
+					e.cacheResolvedClaims(out.cacheKey, out.claimsToCache(capture), out.ttl)
+				}
 				return handler(srv, stream)
 			})
 			return err

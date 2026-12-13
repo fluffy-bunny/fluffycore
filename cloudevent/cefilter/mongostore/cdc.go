@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync/atomic"
 
+	zerolog "github.com/rs/zerolog"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -52,6 +53,11 @@ type FilterCDC struct {
 
 	// Deprecated: ignored, as Tokens.
 	TokenID string
+
+	// OnDecodeError, if set, is called with each change stream event that cannot be
+	// decoded; the event is then skipped. When nil, the error is logged (zerolog, from
+	// Run's ctx) at warn level. Decode errors used to be dropped silently.
+	OnDecodeError func(err error)
 
 	running atomic.Bool
 	// Resume position: the last change stream token, or -- before the stream has produced
@@ -138,9 +144,8 @@ func (c *FilterCDC) runOnce(ctx context.Context, changes chan<- FilterChange) er
 	for cs.Next(ctx) {
 		change, err := decodeEvent(cs.Current)
 		if err != nil {
-			// Undecodable event: log in production, then skip.
-			// Replacing this with your structured logger is recommended.
-			_ = fmt.Errorf("cefilter cdc: decode event: %w", err)
+			// Undecodable event: report it, then skip.
+			c.reportDecodeError(ctx, fmt.Errorf("cefilter cdc: decode event: %w", err))
 		} else if change != nil {
 			if err := chanSend(ctx, changes, *change); err != nil {
 				return err
@@ -238,10 +243,29 @@ func isResumeLost(err error) bool {
 	return false
 }
 
+// reportDecodeError hands err to OnDecodeError, or logs it when that is nil.
+func (c *FilterCDC) reportDecodeError(ctx context.Context, err error) {
+	if c.OnDecodeError != nil {
+		c.OnDecodeError(err)
+		return
+	}
+	zerolog.Ctx(ctx).Warn().Err(err).Msg("cefilter cdc: skipping undecodable change stream event")
+}
+
 // decodeEvent converts a raw change stream document into a FilterChange.
 // Returns (nil, nil) for operation types the CDC does not act on.
+//
+// Fields are read with the error-returning accessors: StringValue panics on a value of
+// another type (e.g. an ObjectID _id), and nothing recovers on the Run goroutine.
 func decodeEvent(raw bson.Raw) (*FilterChange, error) {
-	opType := raw.Lookup("operationType").StringValue()
+	opVal, err := raw.LookupErr("operationType")
+	if err != nil {
+		return nil, fmt.Errorf("operationType missing: %w", err)
+	}
+	opType, ok := opVal.StringValueOK()
+	if !ok {
+		return nil, fmt.Errorf("operationType is %s, not a string", opVal.Type)
+	}
 
 	switch opType {
 	case "insert", "update", "replace":
@@ -262,7 +286,14 @@ func decodeEvent(raw bson.Raw) (*FilterChange, error) {
 
 	case "delete":
 		// Hard delete — documentKey._id is the filter Name because we use Name as _id.
-		name := raw.Lookup("documentKey", "_id").StringValue()
+		idVal, err := raw.LookupErr("documentKey", "_id")
+		if err != nil {
+			return nil, fmt.Errorf("documentKey._id missing in delete event: %w", err)
+		}
+		name, ok := idVal.StringValueOK()
+		if !ok {
+			return nil, fmt.Errorf("documentKey._id is %s, not a string, in delete event", idVal.Type)
+		}
 		if name == "" {
 			return nil, fmt.Errorf("documentKey._id empty in delete event")
 		}

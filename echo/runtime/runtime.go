@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"reflect"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -60,12 +62,17 @@ func New(startup echo_contracts_startup.IStartup) *Runtime {
 }
 
 // Stop ...
+// Stop never blocks: if a stop is already pending (or the runtime already shut down and
+// nobody is waiting) the extra request is dropped.
 func (s *Runtime) Stop() {
-	s.waitChannel <- os.Interrupt
+	select {
+	case s.waitChannel <- os.Interrupt:
+	default:
+	}
 }
 
-// Wait for someone to call stop
-func (s *Runtime) Wait() {
+// notifySignals routes the shutdown signals to waitChannel.
+func (s *Runtime) notifySignals() {
 	signal.Notify(
 		s.waitChannel,
 		os.Interrupt,
@@ -73,6 +80,11 @@ func (s *Runtime) Wait() {
 		syscall.SIGQUIT,
 		syscall.SIGTERM,
 	)
+}
+
+// Wait for someone to call stop
+func (s *Runtime) Wait() {
+	s.notifySignals()
 	<-s.waitChannel
 }
 
@@ -176,16 +188,7 @@ func (s *Runtime) phase3() error {
 	// MIDDLEWARE
 	//-------------------------------------------------------
 	// Recovery middleware first so it catches panics from all subsequent middleware and handlers.
-	s.echo.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(c *echo.Context) (err error) {
-			defer func() {
-				if r := recover(); r != nil {
-					err = echo.ErrInternalServerError
-				}
-			}()
-			return next(c)
-		}
-	})
+	s.echo.Use(recoverMiddleware)
 
 	s.echo.Use(middleware_logger.EnsureContextLogger(s.Container))
 
@@ -197,8 +200,13 @@ func (s *Runtime) phase3() error {
 
 	// we have all our required upfront middleware running
 	// now we can add the optional startup ones.
-	s.Startup.Configure(s.echo, s.Container)
-	s.Startup.RegisterStaticRoutes(s.echo)
+	// A failed Configure (e.g. while installing auth middleware) must not start the server.
+	if err := s.Startup.Configure(s.echo, s.Container); err != nil {
+		return fmt.Errorf("startup Configure failed: %w", err)
+	}
+	if err := s.Startup.RegisterStaticRoutes(s.echo); err != nil {
+		return fmt.Errorf("startup RegisterStaticRoutes failed: %w", err)
+	}
 
 	// register our handlers
 	handlerFactory := di.Get[contracts_handler.IHandlerFactory](s.Container)
@@ -251,6 +259,36 @@ func (s *Runtime) phase3() error {
 	}
 	return nil
 }
+
+// recoverMiddleware turns a panic into a 500, logging the value and stack through the
+// request's logger. http.ErrAbortHandler is re-panicked: net/http uses it to abort a
+// response silently and expects to see it.
+func recoverMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c *echo.Context) (err error) {
+		defer func() {
+			r := recover()
+			if r == nil {
+				return
+			}
+			if e, ok := r.(error); ok && errors.Is(e, http.ErrAbortHandler) {
+				panic(r)
+			}
+			logger := zerolog.Ctx(c.Request().Context())
+			if logger.GetLevel() == zerolog.Disabled {
+				logger = &log.Logger
+			}
+			logger.Error().
+				Str("panic", fmt.Sprint(r)).
+				Str("stack", string(debug.Stack())).
+				Str("method", c.Request().Method).
+				Str("route", c.Path()).
+				Msg("recovered from panic in handler")
+			err = echo.ErrInternalServerError
+		}()
+		return next(c)
+	}
+}
+
 func (s *Runtime) finalPhase() error {
 	// Finally start the server
 	//----------------------------------------------------------------------------------
@@ -275,38 +313,51 @@ func (s *Runtime) finalPhase() error {
 			}
 		}
 	}
+	// The serve context is created here, before the serve goroutine starts, so s.cancel is
+	// written and read on this goroutine only, and a Stop() that lands before the server is
+	// up still cancels it.
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	defer cancel()
+	serveDone := make(chan struct{})
 	future := fluffycore_async.ExecuteWithPromiseAsync(func(promise async.Promise[*fluffycore_async.AsyncResponse]) {
 		var err error
 		defer func() {
+			close(serveDone)
 			promise.Success(&fluffycore_async.AsyncResponse{
 				Message: "End Serve - echo Server",
 				Error:   err,
 			})
 		}()
 		log.Info().Msg("server starting up")
-		ctx, cancel := context.WithCancel(context.Background())
-		s.cancel = cancel
 		sc := echo.StartConfig{Address: address}
 		err = sc.Start(ctx, s.echo)
 		if err != nil {
 			log.Error().Err(err).Msg("failed to start server")
 		}
 	})
-	// wait for an interupt to come in
-	s.Wait()
+	// wait for an interupt to come in, or for the server to stop on its own (e.g. the
+	// port is in use): then Run returns its error instead of blocking forever.
+	s.notifySignals()
+	stopRequested := false
+	select {
+	case <-s.waitChannel:
+		stopRequested = true
+	case <-serveDone:
+	}
 
-	for _, hooks := range s.Startup.GetHooks() {
-		if hooks.PreShutdownHook != nil {
-			err := hooks.PreShutdownHook(s.echo)
-			if err != nil {
-				log.Error().Err(err).Msg("Failed to pre shutdown hook")
+	if stopRequested {
+		for _, hooks := range s.Startup.GetHooks() {
+			if hooks.PreShutdownHook != nil {
+				err := hooks.PreShutdownHook(s.echo)
+				if err != nil {
+					log.Error().Err(err).Msg("Failed to pre shutdown hook")
+				}
 			}
 		}
 	}
 
-	if s.cancel != nil {
-		s.cancel()
-	}
+	s.cancel()
 
 	response, err := future.Join()
 	if err != nil {
@@ -315,6 +366,10 @@ func (s *Runtime) finalPhase() error {
 	}
 	asyncResponse := response
 	err = asyncResponse.Error
+	if stopRequested && errors.Is(err, context.Canceled) {
+		// Stopped before the listener was up: a requested shutdown, not a failure.
+		err = nil
+	}
 	// A failed Start is already logged at error where it happens.
 	log.Info().Msg(asyncResponse.Message)
 	return err

@@ -10,7 +10,6 @@ package gencert
 import (
 	"fmt"
 	"path/filepath"
-	"time"
 
 	"github.com/fluffy-bunny/fluffycore/utils/certgen"
 	"github.com/spf13/cobra"
@@ -60,9 +59,12 @@ func Init(rootCmd *cobra.Command) {
 }
 
 func run() error {
-	validFor := time.Duration(validDays) * 24 * time.Hour
-	if forever {
-		validFor = certgen.Forever
+	validFor := certgen.Forever
+	if !forever {
+		var err error
+		if validFor, err = validForFromDays(validDays); err != nil {
+			return fmt.Errorf("gencert: %w", err)
+		}
 	}
 
 	bundle, err := certgen.NewBundle(certgen.BundleOptions{

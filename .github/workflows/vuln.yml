@@ -1,0 +1,73 @@
+# Checks the code against the Go vulnerability database (https://vuln.go.dev).
+#
+# govulncheck reports a vulnerability only when this module's code can reach the vulnerable
+# function, in a dependency or in the Go standard library. That makes a failure here worth acting
+# on, unlike a Dependabot alert, which fires for any vulnerable module in go.mod.
+#
+# The daily run is the one that matters: a new advisory lands without any commit to this repo. When
+# it finds something it opens an issue (or comments on the one already open).
+
+name: Vulnerability scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          # The newest patch release, so a fixed standard library is picked up without a commit.
+          go-version: "^1.27"
+          check-latest: true
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+
+      - name: Run govulncheck
+        run: |
+          set -o pipefail
+          govulncheck ./... 2>&1 | tee govulncheck.txt
+
+      - name: Open or update an issue
+        # Only for the unattended runs. A pull request or push already shows the failure to the
+        # person who caused it.
+        if: failure() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ISSUE_TITLE: "govulncheck: reachable vulnerability on main"
+        run: |
+          {
+            echo "The daily vulnerability scan found a vulnerability that this module's code can reach."
+            echo
+            echo "Run: $RUN_URL"
+            echo
+            echo '```'
+            # Keep the comment under GitHub's size limit.
+            tail -c 60000 govulncheck.txt
+            echo '```'
+          } > body.md
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "in:title \"$ISSUE_TITLE\"" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body-file body.md
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body-file body.md
+          fi

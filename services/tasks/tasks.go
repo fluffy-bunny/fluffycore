@@ -54,6 +54,13 @@ func (s *service) Stop() error {
 	return nil
 }
 
+// Dispose stops the scheduler when the DI container is disposed, so a container that is
+// thrown away without an explicit Stop no longer leaks the scheduler's task goroutines.
+// Stop is already idempotent, so Dispose is too.
+func (s *service) Dispose() {
+	_ = s.Stop()
+}
+
 // current returns the running scheduler, or nil before Start / after Stop.
 func (s *service) current() *madflojo_tasks.Scheduler {
 	s.mu.Lock()

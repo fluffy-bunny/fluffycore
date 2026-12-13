@@ -96,6 +96,17 @@ func isMethodIgnored(method *protogen.Method) bool {
 
 	return strings.Contains(string(method.Comments.Leading), ignore)
 }
+
+// protoPackagePrefix returns "<package>." for a .proto with a package and "" for one
+// without (the gRPC full method name is then "/Service/Method"). It used to dereference
+// the *string directly, which panicked the plugin on a .proto with no package.
+func protoPackagePrefix(fd interface{ GetPackage() string }) string {
+	if pkg := fd.GetPackage(); pkg != "" {
+		return pkg + "."
+	}
+	return ""
+}
+
 func ExtractLastPart(namespace string) string {
 	parts := strings.Split(namespace, ":")
 	if len(parts) == 0 {
@@ -292,12 +303,15 @@ func (s *serviceGenContext) genClient() {
 	*/
 
 	for _, method := range service.Methods {
+		serverType := method.Parent.GoName
+		key := "/" + protoPackagePrefix(s.file.Proto) + serverType + "/" + method.GoName
+		methodGenCtx := s.MethodMapGenCtx[key]
 		if isMethodIgnored(method) {
+			// The struct is returned as <Svc>Client, so it must implement every method;
+			// skipping ignored methods made the generated code fail to compile.
+			methodGenCtx.generateIgnoredClientMethodStub()
 			continue
 		}
-		serverType := method.Parent.GoName
-		key := "/" + *s.file.Proto.Package + "." + serverType + "/" + method.GoName
-		methodGenCtx := s.MethodMapGenCtx[key]
 		if method.Desc.IsStreamingClient() || method.Desc.IsStreamingServer() {
 			methodGenCtx.generateStreamingClientMethodStub()
 		} else {
@@ -345,6 +359,19 @@ func (s *methodGenContext) generateStreamingClientMethodStub() {
 	g.P("}")
 	g.P()
 }
+
+// generateIgnoredClientMethodStub emits a method for one marked fluffycore:nats:ignore,
+// which has no NATS endpoint; it answers Unimplemented.
+func (s *methodGenContext) generateIgnoredClientMethodStub() {
+	method := s.ProtogenMethod
+	g := s.g
+	internalClientName := fmt.Sprintf("%vNATSMicroClient", s.service.GoName)
+	g.P("// ", method.GoName, " - marked fluffycore:nats:ignore, not available via NATS.")
+	g.P("func (s *", internalClientName, ") ", s.grpcClientMethodSignature(), "{")
+	g.P("\treturn nil, ", grpcStatusPackage.Ident("Error"), "(", grpcCodesPackage.Ident("Unimplemented"), ", \"", method.GoName, " is not available via NATS\")")
+	g.P("}")
+	g.P()
+}
 func (s *methodGenContext) generateClientMethodShim() {
 	/*
 		func (s *GreeterNATSMicroClient) SayHello(ctx context.Context, in *HelloRequest, opts ...grpc.CallOption) (*HelloReply, error) {
@@ -368,7 +395,7 @@ func (s *methodGenContext) generateClientMethodShim() {
 	service := s.service
 	proto := s.file.Proto
 	namespace := getServiceNamespace(service)
-	groupName := *proto.Package + "." + service.GoName
+	groupName := protoPackagePrefix(proto) + service.GoName
 	if fluffycore_utils.IsNotEmptyOrNil(namespace) {
 		namespace = namespace + "."
 	}
@@ -438,7 +465,7 @@ func (s *serviceGenContext) genService() {
 	// IServiceEndpointRegistration
 
 	namespace := getServiceNamespace(service)
-	groupName := *proto.Package + "." + service.GoName
+	groupName := protoPackagePrefix(proto) + service.GoName
 	if fluffycore_utils.IsNotEmptyOrNil(namespace) {
 		namespace = namespace + "."
 	}
@@ -448,7 +475,7 @@ func (s *serviceGenContext) genService() {
 
 	for _, method := range service.Methods {
 		serverType := method.Parent.GoName
-		key := "/" + *proto.Package + "." + serverType + "/" + method.GoName
+		key := "/" + protoPackagePrefix(proto) + serverType + "/" + method.GoName
 		methodGenCtx := newMethodGenContext(s.uniqueRunID, method, gen, file, g, service)
 		s.MethodMapGenCtx[key] = methodGenCtx
 	}
@@ -473,7 +500,7 @@ func (s *serviceGenContext) genService() {
 				continue
 			}
 			serverType := method.Parent.GoName
-			key := "/" + *proto.Package + "." + serverType + "/" + method.GoName
+			key := "/" + protoPackagePrefix(proto) + serverType + "/" + method.GoName
 			hrV := "{  WildcardToken: \"" + hr.WildcardToken + "\",ParameterizedToken: \"" + hr.ParameterizedToken + "\"}"
 			g.P("	\"", key, "\":", hrV, ",")
 		}
@@ -658,7 +685,7 @@ func (s *serviceGenContext) genService() {
 				continue
 			}
 			serverType := method.Parent.GoName
-			key := "/" + *proto.Package + "." + serverType + "/" + method.GoName
+			key := "/" + protoPackagePrefix(proto) + serverType + "/" + method.GoName
 			methodGenCtx := s.MethodMapGenCtx[key]
 			// only do it if it is not streaming
 			if !method.Desc.IsStreamingClient() && !method.Desc.IsStreamingServer() {
@@ -761,6 +788,8 @@ func (s *methodGenContext) generateNATSMethodGRPCGateway() {
 	g.P("		)")
 	g.P()
 	g.P("		if err != nil {")
+	// The service is already live on the connection; stop it rather than leak it.
+	g.P("			_ = svc.Stop()")
 	g.P("			return nil, err")
 	g.P("		}")
 	g.P()

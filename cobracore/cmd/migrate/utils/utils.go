@@ -2,6 +2,7 @@ package utils
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -136,12 +137,16 @@ func UpPersistentPreRunE(cmd *cobra.Command, args []string) error {
 	if len(step) > 0 {
 		log.Info().Str("step", step).Msg("Found --step")
 
-		StepN, err = strconv.ParseUint(step, 10, 64)
+		n, err := strconv.ParseUint(step, 10, 64)
+		if err == nil {
+			err = validateSteps(n)
+		}
 		if err != nil {
 			log.Error().Err(err).Str("step", step).
 				Msg("Invalid step argument")
 			return err
 		}
+		StepN = n
 	}
 
 	return nil
@@ -239,6 +244,15 @@ func Migrate(md MigrateDirection) error {
 	return err
 }
 
+// validateSteps rejects a step count that does not fit migrate's int argument. Without it
+// `up --step 18446744073709551615` became Steps(int(steps)) == Steps(-1): a DOWN migration.
+func validateSteps(steps uint64) error {
+	if steps > math.MaxInt32 {
+		return fmt.Errorf("--step %d is too large (maximum %d)", steps, math.MaxInt32)
+	}
+	return nil
+}
+
 // migrator is the part of *migrate.Migrate that run uses (an interface so it can be tested
 // without a database).
 type migrator interface {
@@ -251,6 +265,11 @@ type migrator interface {
 // run performs md. Force always forces the given version: --step used to take precedence
 // over the direction, so `force --version N --step S` ran S *up* migrations instead.
 func run(m migrator, md MigrateDirection, steps uint64, version int) error {
+	if md != MigrateForce {
+		if err := validateSteps(steps); err != nil {
+			return err
+		}
+	}
 	switch md {
 	case MigrateForce:
 		return m.Force(version)

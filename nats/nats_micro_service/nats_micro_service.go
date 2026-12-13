@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	di "github.com/fluffy-bunny/fluffy-dozm-di"
@@ -37,9 +38,39 @@ type NATSMicroHandlerInfo struct {
 type NATSMicroConfig struct {
 	NATSUrl         string `json:"natsUrl"`
 	ClientID        string `json:"clientId"`
-	ClientSecret    string `json:"clientSecret"`
+	ClientSecret    string `json:"clientSecret" redact:"true"`
 	TimeoutDuration string `json:"timeoutDuration"`
 }
+
+// defaultHandlerTimeout bounds each bridged request when no timeout has been configured.
+// HandleRequest used to call the gRPC handler with context.Background(), and NATS micro runs
+// handlers inline per endpoint, so one hung call stalled that endpoint for good.
+// A var so tests can shorten it.
+var defaultHandlerTimeout = 30 * time.Second
+
+// handlerTimeoutNanos holds the configured per-request timeout; 0 means defaultHandlerTimeout.
+var handlerTimeoutNanos atomic.Int64
+
+// SetHandlerTimeout sets the per-request timeout HandleRequest gives the gRPC call it bridges
+// to. d <= 0 restores the default (30s). It is process-wide: generated handlers call
+// HandleRequest without a config. NATSMicroServicesContainer.Register applies
+// NATSMicroConfig.TimeoutDuration through it when that is set.
+func SetHandlerTimeout(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	handlerTimeoutNanos.Store(int64(d))
+}
+
+func handlerTimeout() time.Duration {
+	if d := time.Duration(handlerTimeoutNanos.Load()); d > 0 {
+		return d
+	}
+	return defaultHandlerTimeout
+}
+
+// replaceTokenRegex finds ${token} parameters; compiled once rather than per request.
+var replaceTokenRegex = regexp.MustCompile(`\$\{([^}]+)\}`)
 
 func AddNatsMicroConfig(builder di.ContainerBuilder, config *NATSMicroConfig) {
 	di.AddInstance[*NATSMicroConfig](builder, config)
@@ -153,10 +184,12 @@ func ExtractRouteParams(route string, parameterizedRoute string) (map[string]str
 	return params, nil
 }
 
+// parseTokens splits a parameterized route the same way the subject is split: on '.',
+// keeping ${...} parameters intact. It used to match `\w+|\$\{[^}]+\}`, so a static token
+// with a hyphen (e.g. a namespace "my-team") became two tokens and every request failed
+// with "token count mismatch".
 func parseTokens(expr string) ([]string, error) {
-	re := regexp.MustCompile(`(\w+|\$\{[^}]+\})`)
-	matches := re.FindAllString(expr, -1)
-	return matches, nil
+	return tokenizeRouteWithNesting(expr)
 }
 
 // Expected output:
@@ -222,11 +255,8 @@ func isParameterToken(token string) bool {
 
 // ReplaceTokens replaces tokens in the input string using TokenToValue
 func ReplaceTokens(parameterizedToken string, m protoreflect.ProtoMessage) (string, error) {
-	// Regular expression to find tokens like ${token}
-	tokenRegex := regexp.MustCompile(`\$\{([^}]+)\}`)
-
-	// Find all matches
-	matches := tokenRegex.FindAllStringSubmatch(parameterizedToken, -1)
+	// Find all tokens like ${token}
+	matches := replaceTokenRegex.FindAllStringSubmatch(parameterizedToken, -1)
 
 	// Create a copy of the input string to modify
 	replacedString := parameterizedToken
@@ -338,7 +368,8 @@ func HandleRequest[Req, Resp any](
 			respondError(req, grpcstatus.Error(codes.Internal, "internal error"))
 		}
 	}()
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), handlerTimeout())
+	defer cancel()
 	// propegate all req.Headers to the grpc metadata
 	dd := ConvertToStringMap(req.Headers())
 	md := metadata.New(dd)
@@ -403,6 +434,59 @@ type NATSMicroServicesContainer struct {
 	rootContainer     di.Container
 	mutex             sync.Mutex
 	registered        bool
+	// closed is set once the connection has been closed (by Shutdown, or by a failed
+	// Register); a second Shutdown is then a no-op.
+	closed bool
+}
+
+// shutdownDrainTimeout caps how long Shutdown waits for the connection to drain, so
+// in-flight requests can still reply, before closing it outright. A var so tests can
+// shorten it.
+var shutdownDrainTimeout = 10 * time.Second
+
+// drainAndClose drains nc (letting in-flight handlers reply), waiting at most
+// shutdownDrainTimeout or until ctx is done, then closes it.
+func drainAndClose(ctx context.Context, nc *nats.Conn) {
+	if nc == nil || nc.IsClosed() {
+		return
+	}
+	if err := nc.Drain(); err != nil {
+		nc.Close()
+		return
+	}
+	timer := time.NewTimer(shutdownDrainTimeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for !nc.IsClosed() {
+		select {
+		case <-ctx.Done():
+			nc.Close()
+			return
+		case <-timer.C:
+			nc.Close()
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// applyConfiguredHandlerTimeout reads NATSMicroConfig.TimeoutDuration, if registered, and
+// applies it as the per-request bridge timeout.
+func (s *NATSMicroServicesContainer) applyConfiguredHandlerTimeout(log zerolog.Logger) {
+	if s.rootContainer == nil {
+		return
+	}
+	cfg, err := di.TryGet[*NATSMicroConfig](s.rootContainer)
+	if err != nil || cfg == nil || cfg.TimeoutDuration == "" {
+		return
+	}
+	d, err := time.ParseDuration(cfg.TimeoutDuration)
+	if err != nil || d <= 0 {
+		log.Warn().Str("timeoutDuration", cfg.TimeoutDuration).Msg("invalid NATSMicroConfig.TimeoutDuration; using the default handler timeout")
+		return
+	}
+	SetHandlerTimeout(d)
 }
 
 // NewNATSMicroServicesContainer creates a new container for managing NATS micro service registrations.
@@ -424,7 +508,11 @@ func (s *NATSMicroServicesContainer) Register(ctx context.Context, conn *grpc.Cl
 	if s.registered {
 		return nil
 	}
+	if s.closed {
+		return grpcstatus.Error(codes.FailedPrecondition, "NATS micro services container is shut down")
+	}
 	log := zerolog.Ctx(ctx).With().Logger()
+	s.applyConfiguredHandlerTimeout(log)
 
 	natsMicroServiceRegistrations := di.Get[[]contracts_endpoint.INATSEndpointRegistration](s.rootContainer)
 	for _, reg := range natsMicroServiceRegistrations {
@@ -432,6 +520,16 @@ func (s *NATSMicroServicesContainer) Register(ctx context.Context, conn *grpc.Cl
 			&contracts_nats_micro_service.NATSMicroServiceRegisrationOption{})
 		if err != nil {
 			log.Error().Err(err).Msg("failed to AddService")
+			// Services 1..N-1 used to stay live, and since registered stayed false Shutdown
+			// did nothing and the connection was never closed.
+			if stopErr := s.stopNATSMicroServices(ctx, s.natsMicroServices); stopErr != nil {
+				log.Error().Err(stopErr).Msg("failed to stop NATS micro services after a registration failure")
+			}
+			s.natsMicroServices = nil
+			if s.nc != nil {
+				s.nc.Close()
+			}
+			s.closed = true
 			return err
 		}
 		if natsMicroService == nil {
@@ -447,15 +545,22 @@ func (s *NATSMicroServicesContainer) Register(ctx context.Context, conn *grpc.Cl
 func (s *NATSMicroServicesContainer) Shutdown(ctx context.Context) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	if !s.registered {
+	if s.closed {
 		return nil
 	}
+	s.closed = true
 	log := zerolog.Ctx(ctx).With().Logger()
-	err := s.stopNATSMicroServices(ctx, s.natsMicroServices)
-	if err != nil {
-		log.Error().Err(err).Msg("failed to StopNATSMicroServices")
+	var err error
+	if s.registered {
+		err = s.stopNATSMicroServices(ctx, s.natsMicroServices)
+		if err != nil {
+			log.Error().Err(err).Msg("failed to StopNATSMicroServices")
+		}
 	}
-	s.nc.Close()
+	// Stop drains the endpoints asynchronously; closing the connection straight away cut off
+	// in-flight requests before they could reply. Drain it (bounded) first. The connection is
+	// closed even when registration never completed.
+	drainAndClose(ctx, s.nc)
 	return err
 }
 

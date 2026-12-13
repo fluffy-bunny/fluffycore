@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	fluffycore_utils "github.com/fluffy-bunny/fluffycore/utils"
@@ -136,6 +137,14 @@ func (s *NATSClient) createNATSRequestHeaders(ctx context.Context) (nats.Header,
 		token, err := s.tokenSource.Token()
 		if err != nil {
 			return nil, err
+		}
+		// nats.Header is case-sensitive: the "authorization" key copied from the gRPC
+		// metadata survived next to "Authorization", the server lowercases both, and map
+		// iteration picked one at random. Drop every case variant before setting ours.
+		for k := range headers {
+			if strings.EqualFold(k, wellknown.HeaderAuthorization) {
+				delete(headers, k)
+			}
 		}
 		headers.Set(wellknown.HeaderAuthorization, wellknown.AuthSchemeBearerPrefix+token.AccessToken)
 	}

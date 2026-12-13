@@ -131,6 +131,7 @@ func RegisterGreeterNATSHandlerClient(ctx context.Context, nc *nats_go.Conn, cli
 	)
 
 	if err != nil {
+		_ = svc.Stop()
 		return nil, err
 	}
 
@@ -176,6 +177,7 @@ func RegisterGreeterNATSHandlerClient(ctx context.Context, nc *nats_go.Conn, cli
 	)
 
 	if err != nil {
+		_ = svc.Stop()
 		return nil, err
 	}
 
@@ -221,6 +223,7 @@ func RegisterGreeterNATSHandlerClient(ctx context.Context, nc *nats_go.Conn, cli
 	)
 
 	if err != nil {
+		_ = svc.Stop()
 		return nil, err
 	}
 
@@ -266,6 +269,7 @@ func RegisterGreeterNATSHandlerClient(ctx context.Context, nc *nats_go.Conn, cli
 	)
 
 	if err != nil {
+		_ = svc.Stop()
 		return nil, err
 	}
 
@@ -311,6 +315,7 @@ func RegisterGreeterNATSHandlerClient(ctx context.Context, nc *nats_go.Conn, cli
 	)
 
 	if err != nil {
+		_ = svc.Stop()
 		return nil, err
 	}
 
@@ -509,6 +514,7 @@ func RegisterGreeter2NATSHandlerClient(ctx context.Context, nc *nats_go.Conn, cl
 	)
 
 	if err != nil {
+		_ = svc.Stop()
 		return nil, err
 	}
 

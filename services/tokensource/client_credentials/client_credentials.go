@@ -2,6 +2,8 @@ package client_credentials
 
 import (
 	"context"
+	"net/http"
+	"time"
 
 	di "github.com/fluffy-bunny/fluffy-dozm-di"
 	fluffycore_contracts_tokensource "github.com/fluffy-bunny/fluffycore/contracts/tokensource"
@@ -20,6 +22,11 @@ var stemService = (*service)(nil)
 
 var _ fluffycore_contracts_tokensource.IAppTokenSource = stemService
 
+// tokenEndpointTimeout bounds each call to the token endpoint. The token source used to
+// use http.DefaultClient (no timeout), so a stalled token endpoint blocked every caller
+// waiting on the token source's mutex forever. A var so tests can shorten it.
+var tokenEndpointTimeout = 30 * time.Second
+
 func (s *service) Ctor(config *fluffycore_contracts_tokensource.AppTokenSourceConfig) (fluffycore_contracts_tokensource.IAppTokenSource, error) {
 
 	clientId := config.ClientID
@@ -34,7 +41,10 @@ func (s *service) Ctor(config *fluffycore_contracts_tokensource.AppTokenSourceCo
 		Scopes:       scopes,
 	}
 
-	tokenSource := ccConfig.TokenSource(context.Background())
+	ctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{
+		Timeout: tokenEndpointTimeout,
+	})
+	tokenSource := ccConfig.TokenSource(ctx)
 	return &service{
 		config:      config,
 		tokenSource: tokenSource,

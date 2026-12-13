@@ -118,11 +118,15 @@ func (m *MongoStore) loadExisting(session *sessions.Session) error {
 func (m *MongoStore) Save(r *http.Request, w http.ResponseWriter,
 	session *sessions.Session) error {
 	if session.Options.MaxAge < 0 {
-		if err := m.delete(session); err != nil {
-			return err
+		// An empty ID means there is no stored document to delete (e.g. it already expired
+		// and loadExisting reset the ID). Either way the expiring cookie is always written:
+		// returning before it left the client holding the cookie after logout.
+		var err error
+		if session.ID != "" {
+			err = m.delete(session)
 		}
 		m.Token.SetToken(w, session.Name(), "", session.Options)
-		return nil
+		return err
 	}
 
 	if session.ID == "" {

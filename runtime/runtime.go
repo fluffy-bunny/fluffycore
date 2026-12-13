@@ -72,6 +72,30 @@ type ServerInstance struct {
 type Runtime struct {
 	ServerInstance *ServerInstance
 	waitChannel    chan os.Signal
+
+	// ShutdownTimeout bounds each graceful-shutdown phase (the gRPC-Gateway HTTP server's
+	// Shutdown and the gRPC server's GracefulStop). When it elapses the server is stopped
+	// hard. Zero (the default) means defaultShutdownTimeout (30s). A second stop request
+	// (signal or Stop) during shutdown always forces an immediate hard stop.
+	ShutdownTimeout time.Duration
+}
+
+// defaultShutdownTimeout is used when Runtime.ShutdownTimeout is zero. Shutdown used to have
+// no deadline at all: one long-lived stream or a stuck gateway request hung the process.
+var defaultShutdownTimeout = 30 * time.Second
+
+// gRPC-Gateway HTTP server timeouts. ReadTimeout/WriteTimeout are deliberately left unset:
+// they bound the whole request/response and would cut off streaming calls through the gateway.
+const (
+	gatewayReadHeaderTimeout = 10 * time.Second
+	gatewayIdleTimeout       = 120 * time.Second
+)
+
+func (s *Runtime) shutdownTimeout() time.Duration {
+	if s.ShutdownTimeout > 0 {
+		return s.ShutdownTimeout
+	}
+	return defaultShutdownTimeout
 }
 
 // NewRuntime returns an instance of a new Runtime
@@ -270,6 +294,12 @@ func (s *Runtime) StartWithListenter(lis net.Listener, startup fluffycore_contra
 
 	serverOpts = append(serverOpts, grpc.MaxRecvMsgSize(maxRecvMsgSize))
 	serverOpts = append(serverOpts, grpc.MaxSendMsgSize(maxSendMsgSize))
+	// Framework default keepalive. It must come BEFORE the startup's options: for
+	// grpc.KeepaliveParams the last option wins, and it used to be appended after
+	// ConfigureServerOpts, silently overriding a startup's own KeepaliveParams.
+	serverOpts = append(serverOpts, grpc.KeepaliveParams(keepalive.ServerParameters{
+		MaxConnectionIdle: 5 * time.Minute,
+	}))
 
 	ddConfig, err := di.TryGet[*contracts_profiler.Config](si.RootContainer)
 	if err == nil && ddConfig.TracingEnabled {
@@ -284,9 +314,6 @@ func (s *Runtime) StartWithListenter(lis net.Listener, startup fluffycore_contra
 	serverOpts = append(serverOpts, startup.ConfigureServerOpts(ctx)...)
 	startup.Configure(ctx, si.RootContainer, unaryServerInterceptorBuilder, streamServerInterceptorBuilder)
 
-	serverOpts = append(serverOpts, grpc.KeepaliveParams(keepalive.ServerParameters{
-		MaxConnectionIdle: 5 * time.Minute,
-	}))
 	unaryInterceptors := unaryServerInterceptorBuilder.GetUnaryServerInterceptors()
 	if len(unaryInterceptors) != 0 {
 		serverOpts = append(serverOpts, grpc.ChainUnaryInterceptor(unaryInterceptors...))
@@ -350,7 +377,9 @@ func (s *Runtime) StartWithListenter(lis net.Listener, startup fluffycore_contra
 		}
 	}
 
-	future := asyncServeGRPC(ctx, grpcServer, lis)
+	// A Serve that fails (rather than returning because we stopped it) used to be only
+	// logged: the process stayed up serving nothing until signalled. Run the normal stop path.
+	future := asyncServeGRPC(ctx, grpcServer, lis, func(error) { s.Stop() })
 	si.Server = grpcServer
 	si.Future = future
 
@@ -417,16 +446,30 @@ func (s *Runtime) StartWithListenter(lis net.Listener, startup fluffycore_contra
 		}
 
 		restBindAddr := getBindAddress()
-		gwServer := &http.Server{
-			Addr:    fmt.Sprintf("%s:%d", restBindAddr, coreConfig.RESTPort),
-			Handler: gwmux,
-		}
+		gwServer := newGatewayHTTPServer(fmt.Sprintf("%s:%d", restBindAddr, coreConfig.RESTPort), gwmux)
 		si.ServerGRPCGatewayMux = gwServer
-		future := asyncServeGRPCGatewayMux(gwServer)
+		future := asyncServeGRPCGatewayMux(gwServer, func(error) { s.Stop() })
 		si.FutureGRPCGatewayMux = future
 	}
+	// Stop capturing signals once the runtime returns, so they get their default behaviour
+	// (and are not silently swallowed by a channel nobody reads) again.
+	defer signal.Stop(s.waitChannel)
 	s.Wait()
 	log.Info().Msg("Interrupt triggered")
+
+	// A second stop request (Ctrl-C, SIGTERM, Stop) during shutdown forces an immediate
+	// hard stop. The signal channel used to be read only once, so it was swallowed.
+	forceCtx, forceStop := context.WithCancel(context.Background())
+	defer forceStop()
+	go func() {
+		select {
+		case <-s.waitChannel:
+			log.Warn().Msg("Second stop request received during shutdown: forcing immediate stop")
+			forceStop()
+		case <-forceCtx.Done():
+		}
+	}()
+	shutdownTimeout := s.shutdownTimeout()
 	// Report NOT_SERVING before draining so load balancers stop sending new traffic; the
 	// health service used to say SERVING right up to the end.
 	if shutdowner, ok := healthServer.(interface{ Shutdown() }); ok {
@@ -443,12 +486,10 @@ func (s *Runtime) StartWithListenter(lis net.Listener, startup fluffycore_contra
 
 	startup.OnPreServerShutdown(ctx)
 	if si.ServerGRPCGatewayMux != nil {
-		if shutdownErr := si.ServerGRPCGatewayMux.Shutdown(context.Background()); shutdownErr != nil {
-			log.Error().Err(shutdownErr).Msg("Failed to shutdown gRPC gateway HTTP server")
-		}
+		shutdownHTTPServer(forceCtx, si.ServerGRPCGatewayMux, shutdownTimeout)
 	}
 	si.Scheduler.Stop()
-	si.Server.GracefulStop()
+	gracefulStopGRPC(forceCtx, si.Server, shutdownTimeout)
 	startup.OnPostServerShutdown(ctx)
 	if si.FutureGRPCGatewayMux != nil {
 		si.FutureGRPCGatewayMux.Join()
@@ -614,7 +655,11 @@ func fixPath(fpath string) string {
 
 	return absPath
 }
-func asyncServeGRPC(ctx context.Context, grpcServer *grpc.Server, lis net.Listener) async.Future[*fluffycore_async.AsyncResponse] {
+
+// asyncServeGRPC serves grpcServer on lis. onError (if non-nil) is called when Serve exits
+// with an error other than the normal result of stopping the server, so the runtime can shut
+// down instead of staying up serving nothing.
+func asyncServeGRPC(ctx context.Context, grpcServer *grpc.Server, lis net.Listener, onError func(error)) async.Future[*fluffycore_async.AsyncResponse] {
 	log := zerolog.Ctx(ctx).With().Logger()
 	return fluffycore_async.ExecuteWithPromiseAsync(func(promise async.Promise[*fluffycore_async.AsyncResponse]) {
 		var err error
@@ -628,13 +673,24 @@ func asyncServeGRPC(ctx context.Context, grpcServer *grpc.Server, lis net.Listen
 		}()
 
 		if err = grpcServer.Serve(lis); err != nil {
-			log.Error().Err(err).Msg("gRPC server exited with error")
+			if errors.Is(err, grpc.ErrServerStopped) {
+				// Serve was called after Stop/GracefulStop: a normal shutdown, not a failure.
+				log.Info().Msg("gRPC server has shut down")
+				return
+			}
+			log.Error().Err(err).Msg("gRPC server exited with error; stopping the runtime")
+			if onError != nil {
+				onError(err)
+			}
 			return
 		}
 		log.Info().Msg("gRPC server has shut down")
 	})
 }
-func asyncServeGRPCGatewayMux(httpServer *http.Server) async.Future[*fluffycore_async.AsyncResponse] {
+
+// asyncServeGRPCGatewayMux runs httpServer.ListenAndServe. onError (if non-nil) is called
+// when it exits with an error other than http.ErrServerClosed (e.g. the port is taken).
+func asyncServeGRPCGatewayMux(httpServer *http.Server, onError func(error)) async.Future[*fluffycore_async.AsyncResponse] {
 	return fluffycore_async.ExecuteWithPromiseAsync(func(promise async.Promise[*fluffycore_async.AsyncResponse]) {
 		var err error
 		log.Info().Msg("gRPC gateway HTTP server starting up")
@@ -647,10 +703,68 @@ func asyncServeGRPCGatewayMux(httpServer *http.Server) async.Future[*fluffycore_
 		}()
 
 		if err = httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Error().Err(err).Msg("gRPC gateway HTTP server exited with error")
+			log.Error().Err(err).Msg("gRPC gateway HTTP server exited with error; stopping the runtime")
+			if onError != nil {
+				onError(err)
+			}
 			return
 		}
 		err = nil // http.ErrServerClosed is expected during graceful shutdown
 		log.Info().Msg("gRPC gateway HTTP server has shut down")
 	})
+}
+
+// newGatewayHTTPServer builds the gRPC-Gateway HTTP server. It used to set no timeouts, so
+// a client could hold a connection open indefinitely by trickling request headers.
+// ReadTimeout/WriteTimeout stay unset on purpose: they would cut off streaming calls.
+func newGatewayHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: gatewayReadHeaderTimeout,
+		IdleTimeout:       gatewayIdleTimeout,
+	}
+}
+
+// shutdownHTTPServer gracefully shuts srv down, giving up after timeout or as soon as
+// force is cancelled, in which case the remaining connections are closed. It used to call
+// Shutdown with context.Background(), which waits forever for a stuck request.
+func shutdownHTTPServer(force context.Context, srv *http.Server, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(force, timeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Warn().Err(err).Msg("gRPC gateway HTTP server did not shut down gracefully; closing remaining connections")
+		if cerr := srv.Close(); cerr != nil {
+			log.Error().Err(cerr).Msg("Failed to close gRPC gateway HTTP server")
+		}
+	}
+}
+
+// gracefulStopGRPC runs srv.GracefulStop, falling back to srv.Stop after timeout or as soon
+// as force is cancelled. GracefulStop alone waits for every in-flight RPC, so a single
+// long-lived stream used to hang shutdown forever. It reports whether the graceful stop
+// completed on its own.
+func gracefulStopGRPC(force context.Context, srv *grpc.Server, timeout time.Duration) bool {
+	if srv == nil {
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		srv.GracefulStop()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		log.Warn().Dur("timeout", timeout).Msg("gRPC server did not stop gracefully in time; forcing stop")
+	case <-force.Done():
+		log.Warn().Msg("Forcing gRPC server stop")
+	}
+	// Stop closes every connection, which also unblocks the pending GracefulStop.
+	srv.Stop()
+	<-done
+	return false
 }

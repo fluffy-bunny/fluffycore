@@ -93,20 +93,21 @@ func EnsureContextLoggerOTEL(_ di.Container, opt ...TraceOption) echo.Middleware
 			if len(config.attributes) > 0 {
 				opts = append(opts, trace.WithAttributes(config.attributes...))
 			}
-			// extract the route name which is used for setting a usable name of the span.
-			spanName := extractRoute(r.RequestURI)
-			if spanName == "" {
-				// no path available
-				spanName = "HTTP " + r.Method + " /"
-			}
-
-			// create a good name to recognize where the span originated.
-			spanName = r.Method + " /" + spanName
+			// Name the span from the matched route pattern (bounded cardinality, no query
+			// string), never from the raw request URI.
+			spanName := spanNameFor(c)
 
 			// start the actual trace.Span.
 			ctx, span := config.tracer.Start(ctx, spanName, opts...)
 
-			defer span.End()
+			defer func() {
+				// The route can be set or changed while routing (e.g. when this middleware
+				// runs before the router); name the span from the final match.
+				if final := spanNameFor(c); final != spanName {
+					span.SetName(final)
+				}
+				span.End()
+			}()
 
 			// pass the span through the request context.
 			r = r.WithContext(ctx)
@@ -149,7 +150,13 @@ func EnsureContextLoggerOTEL(_ di.Container, opt ...TraceOption) echo.Middleware
 	}
 }
 
-// extract the route name.
-func extractRoute(uri string) string {
-	return uri[1:]
+// spanNameFor names a server span "METHOD /route/:pattern" from the matched route, or just
+// the method when no route matched. It never uses the request URI, whose path and query
+// string are unbounded and may carry secrets.
+func spanNameFor(c *echo.Context) string {
+	method := c.Request().Method
+	if route := c.Path(); route != "" {
+		return method + " " + route
+	}
+	return method
 }

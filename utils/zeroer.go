@@ -24,10 +24,19 @@ func IsZero(v reflect.Value) bool {
 		// Unexported struct field: v.Interface() would panic.
 		return v.IsZero()
 	}
+	// A nil pointer is zero (it already was, via the final comparison). This must come before
+	// the Zeroer assertion: a nil *T whose T has a value-receiver IsZero (e.g. *time.Time)
+	// satisfies Zeroer, and calling it panics.
+	if v.Kind() == reflect.Ptr && v.IsNil() {
+		return true
+	}
 	it := v.Interface()
-	x, ok := it.(Zeroer)
-	if ok {
-		return x.IsZero()
+	// An interface holding a typed nil pointer: skip the Zeroer call for the same reason and
+	// keep the previous answer (a non-nil interface is not zero).
+	if !holdsNilPointer(v) {
+		if x, ok := it.(Zeroer); ok {
+			return x.IsZero()
+		}
 	}
 
 	switch v.Kind() {
@@ -55,6 +64,15 @@ func IsZero(v reflect.Value) bool {
 	// Compare other types directly:
 	z := reflect.Zero(v.Type())
 	return it == z.Interface()
+}
+
+// holdsNilPointer reports whether v is a non-nil interface value holding a nil pointer.
+func holdsNilPointer(v reflect.Value) bool {
+	if v.Kind() != reflect.Interface || v.IsNil() {
+		return false
+	}
+	e := v.Elem()
+	return e.Kind() == reflect.Ptr && e.IsNil()
 }
 
 // IsEmptyOrNil checks if a value is empty or nil, useful for strings and arrays

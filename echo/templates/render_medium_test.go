@@ -94,3 +94,19 @@ func TestGetTemplateRender_ValidDir(t *testing.T) {
 		t.Fatal("expected non-nil renderer")
 	}
 }
+
+// A missing templates dir under an existing parent (./static/templates with ./static present)
+// used to pass the parent-only check and then fail in filepath.Walk, aborting startup.
+func TestFindAndParseTemplates_MissingRootUnderExistingParent(t *testing.T) {
+	parent := t.TempDir()
+	tmpl, err := FindAndParseTemplates(filepath.Join(parent, "templates"), nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if tmpl == nil {
+		t.Fatal("expected non-nil template")
+	}
+	if _, err := GetTemplateRender(filepath.Join(parent, "templates")); err != nil {
+		t.Fatalf("GetTemplateRender: %v", err)
+	}
+}

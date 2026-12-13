@@ -25,12 +25,11 @@ func EnsureContextLoggerCorrelation(_ di.Container) echo.MiddlewareFunc {
 			}
 			loggerMap[fluffycore_wellknown.LogCorrelationIDName] = correlationID
 
-			// SPANS
+			// SPANS: the incoming span is this request's parent; keep it as-is.
 			span := headers.Get(fluffycore_wellknown.XSpanName)
 
 			if !fluffycore_utils.IsEmptyOrNil(span) {
 				loggerMap[fluffycore_wellknown.LogParentName] = span
-				span = fluffycore_utils.GenerateUniqueID()
 			}
 			// generate a new span for this context
 			newSpanID := fluffycore_utils.GenerateUniqueID()
@@ -44,6 +43,9 @@ func EnsureContextLoggerCorrelation(_ di.Container) echo.MiddlewareFunc {
 				WithValue(ctx, fluffycore_wellknown.XParentName, span)
 			ctx = context.
 				WithValue(ctx, fluffycore_wellknown.XSpanName, newSpanID)
+
+			// hand the enriched context to everything downstream
+			c.SetRequest(c.Request().WithContext(ctx))
 
 			log := zerolog.Ctx(ctx)
 			log.UpdateContext(func(c zerolog.Context) zerolog.Context {

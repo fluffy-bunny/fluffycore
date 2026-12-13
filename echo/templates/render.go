@@ -56,8 +56,20 @@ func FolderExists(filePath string) bool {
 func (t *TemplateRenderer) Render(c *echo.Context, w io.Writer, name string, data any) error {
 	return t.templates.ExecuteTemplate(w, name, data)
 }
+
+// dirExists reports whether path itself is an existing directory. FolderExists checks the
+// parent of a file path, which for a templates root such as ./static/templates is "static":
+// a missing templates dir under an existing parent then failed startup in filepath.Walk.
+func dirExists(path string) bool {
+	if path == "" {
+		return true
+	}
+	fi, err := os.Stat(path)
+	return err == nil && fi.IsDir()
+}
+
 func FindAndParseTemplates(rootDir string, funcMap template.FuncMap) (*template.Template, error) {
-	if !FolderExists(rootDir) {
+	if !dirExists(rootDir) {
 		return template.New(""), nil
 	}
 

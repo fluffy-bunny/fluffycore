@@ -81,6 +81,9 @@ func StartNATSHandlerGateway(ctx context.Context, request *StartNATSHandlerGatew
 
 			err = natsMicroServicesContainer.Register(ctx, request.Conn)
 			if err != nil {
+				// Register has already stopped any services it added and closed nc; this
+				// Shutdown is a no-op safety net so nc can never leak from here.
+				_ = natsMicroServicesContainer.Shutdown(ctx)
 				log.Error().Err(err).Msg("failed to RegisterNATSMicroServiceHandlers")
 				return
 			}

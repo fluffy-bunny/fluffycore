@@ -6,7 +6,8 @@ import (
 
 func HasReturnType[T any](fn any) bool {
 	fnType := reflect.TypeOf(fn)
-	if fnType.Kind() != reflect.Func {
+	if fnType == nil || fnType.Kind() != reflect.Func {
+		// nil (untyped) or not a function type
 		// Not a function type
 		return false
 	}

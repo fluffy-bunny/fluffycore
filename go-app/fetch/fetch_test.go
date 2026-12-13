@@ -33,3 +33,39 @@ func TestBuildRequestInit_DoesNotShareState(t *testing.T) {
 		}
 	}
 }
+
+// Decoding used to target a **Response: a JSON null body nil'ed the local pointer and the
+// status assignment panicked.
+func TestDecodeResponse_NullBody(t *testing.T) {
+	type user struct{ Name string }
+	u := &user{}
+	out := &Response{Data: u}
+	if err := decodeResponse("null", 204, out); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out.Code != 204 {
+		t.Fatalf("code = %d", out.Code)
+	}
+}
+
+// Decoding fills the caller's object, including the inner Data pointer.
+func TestDecodeResponse_DecodesIntoExistingObject(t *testing.T) {
+	type user struct{ Name string }
+	u := &user{}
+	out := &Response{Data: u}
+	if err := decodeResponse(`{"message":"ok","data":{"Name":"alice"}}`, 200, out); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out.Message != "ok" || u.Name != "alice" || out.Code != 200 {
+		t.Fatalf("decoded wrong: %+v %+v", out, u)
+	}
+}
+
+// A decode error used to be logged only; output.Error stayed nil.
+func TestDecodeResponse_ErrorIsSetOnOutput(t *testing.T) {
+	out := &Response{}
+	err := decodeResponse(`{not json`, 200, out)
+	if err == nil || out.Error == nil {
+		t.Fatalf("expected error on output, got err=%v output.Error=%v", err, out.Error)
+	}
+}

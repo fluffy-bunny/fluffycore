@@ -14,6 +14,7 @@ import (
 	fluffycore_contracts_middleware "github.com/fluffy-bunny/fluffycore/contracts/middleware"
 	fluffycore_contracts_middleware_auth_jwt "github.com/fluffy-bunny/fluffycore/contracts/middleware/auth/jwt"
 	fluffycore_contracts_propertybag "github.com/fluffy-bunny/fluffycore/contracts/propertybag"
+	authstate "github.com/fluffy-bunny/fluffycore/middleware/auth/internal/authstate"
 	dicontext "github.com/fluffy-bunny/fluffycore/middleware/dicontext"
 	fluffycore_services_common_claimsprincipal "github.com/fluffy-bunny/fluffycore/services/common/claimsprincipal"
 	fluffycore_wellknown "github.com/fluffy-bunny/fluffycore/wellknown"
@@ -38,7 +39,6 @@ type (
 )
 
 var _cache *jwkfetch.Cache
-var _issuerConfigs map[string]*fluffycore_contracts_middleware_auth_jwt.IssuerConfig
 var _validatorsOnce sync.Once
 
 // DefaultMinJWKSRefreshInterval is the default minimum time between forced JWKS refreshes
@@ -97,6 +97,11 @@ func keySetForKid(ctx context.Context, jwksURL, kid string) (set jwxk.Set, ok bo
 		// Refreshed recently and the kid still isn't there: don't fetch again.
 		return set, false, nil
 	}
+	// A caller that has already gone away must not stamp the gate: no fetch would happen,
+	// yet every other request would be kept from refreshing for the whole interval.
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	// Record the attempt before fetching, so a failing IdP isn't hammered either.
 	gate.last = time.Now()
 	set, err = refreshJWKS(ctx, jwksURL, "unknown kid")
@@ -107,12 +112,21 @@ func keySetForKid(ctx context.Context, jwksURL, kid string) (set jwxk.Set, ok bo
 	return set, found, nil
 }
 
+// jwksRefreshTimeout bounds one forced JWKS fetch (see refreshJWKS).
+const jwksRefreshTimeout = 10 * time.Second
+
 // refreshJWKS fetches a JWKS URL now and logs how long that took, and why it was needed. Fetches are rare (a
 // first load, or a key rollover) and a slow or failing IdP is what makes a request slow, so they are worth a
 // log line each.
+//
+// The fetch is detached from ctx's cancellation and has its own timeout (jwksRefreshTimeout):
+// the gate has already been stamped for this attempt, so one caller cancelling must not abort
+// the fetch every other request is relying on.
 func refreshJWKS(ctx context.Context, jwksURL string, reason string) (jwxk.Set, error) {
 	started := time.Now()
-	set, err := _cache.Refresh(ctx, jwksURL)
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), jwksRefreshTimeout)
+	defer cancel()
+	set, err := _cache.Refresh(fetchCtx, jwksURL)
 	took := time.Since(started)
 	if err != nil {
 		zerolog.Ctx(ctx).Warn().Err(err).Str("jwks_url", jwksURL).Str("reason", reason).Dur("took", took).
@@ -132,7 +146,6 @@ func init() {
 		panic(err)
 	}
 	_cache = cache
-	_issuerConfigs = make(map[string]*fluffycore_contracts_middleware_auth_jwt.IssuerConfig)
 }
 
 // AddValidators registers JWT validators for each issuer configuration into the DI container.
@@ -144,7 +157,6 @@ func AddValidators(builder di.ContainerBuilder, config *fluffycore_contracts_mid
 			panic(err)
 		}
 
-		_issuerConfigs[issuerConfig.OAuth2Config.Issuer] = dst
 		// Several issuers can share one JWKS URL (for example the same server reached under two names, each
 		// name being its own issuer), and AddValidators can be called again for the same URL. The cache is keyed
 		// by URL and refuses a second registration, so register each URL once. Each issuer still gets its own
@@ -189,11 +201,12 @@ func (s *service) ValidateAccessToken(ctx context.Context, rawToken *fluffycore_
 		// not our issuer, so we aren't handling it and are not returning an error
 		return false, nil
 	}
-	// check if the issuer is in the list of issuers
-	issuerConfig := _issuerConfigs[issuer]
+	// The JWKS URL comes from this validator's own config, like the audiences below. It used
+	// to come from an unlocked package-level map keyed by issuer, so two configs for the same
+	// issuer could mix one's keys with the other's audiences.
 	// An unknown kid may be a key rollover, so the key set is refreshed -- but at most once
 	// per SetMinJWKSRefreshInterval per JWKS URL (see keySetForKid).
-	set, ok, err := keySetForKid(ctx, issuerConfig.OAuth2Config.JWKSUrl, kid)
+	set, ok, err := keySetForKid(ctx, s.config.OAuth2Config.JWKSUrl, kid)
 	if err != nil {
 		return true, status.Errorf(codes.Unauthenticated, "jwks fetch error: %v", err)
 	}
@@ -209,7 +222,8 @@ func (s *service) ValidateAccessToken(ctx context.Context, rawToken *fluffycore_
 	// exp is required: jwxt.Validate accepts a token with no exp, and a signed token that
 	// never expires is a credential that can't be revoked by waiting.
 	if err := jwxt.Validate(trustedToken, jwxt.WithAcceptableSkew(time.Minute*5), jwxt.WithRequiredClaim(jwxt.ExpirationKey)); err != nil {
-		return true, status.Errorf(codes.Unauthenticated, "token signature not valid")
+		// The signature verified; it is the claims (exp, nbf, iat) that failed.
+		return true, status.Errorf(codes.Unauthenticated, "token claims not valid")
 	}
 
 	if len(s.config.Audiences) > 0 {
@@ -353,6 +367,10 @@ func UnaryServerInterceptor(rootContainer di.Container, opts ...ValidationOption
 	requestContextClaimsToPropagate := claimsToPropagate(rootContainer)
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 		scopedContainer := dicontext.GetRequestContainer(ctx)
+		if scopedContainer == nil {
+			// di.Get on a nil container panics; match the stream interceptor.
+			return nil, status.Error(codes.Internal, "authentication unavailable")
+		}
 		claimsPrincipal := di.Get[fluffycore_contracts_common.IClaimsPrincipal](scopedContainer)
 		propertyBag := di.Get[fluffycore_contracts_propertybag.IRequestContextLoggingPropertyBag](scopedContainer)
 
@@ -364,6 +382,7 @@ func UnaryServerInterceptor(rootContainer di.Container, opts ...ValidationOption
 					Value: fluffycore_wellknown.AnonymousSubject,
 				})
 				propertyBag.Set(fluffycore_wellknown.ClaimTypeSub, fluffycore_wellknown.AnonymousSubject)
+				authstate.MarkAnonymous(ctx)
 				return handler(ctx, req)
 			}
 			e, ok := status.FromError(err)
@@ -374,6 +393,7 @@ func UnaryServerInterceptor(rootContainer di.Container, opts ...ValidationOption
 						Value: fluffycore_wellknown.AnonymousSubject,
 					})
 					propertyBag.Set(fluffycore_wellknown.ClaimTypeSub, fluffycore_wellknown.AnonymousSubject)
+					authstate.MarkAnonymous(ctx)
 					return handler(ctx, req)
 				}
 			}
@@ -437,6 +457,7 @@ func StreamServerInterceptor(rootContainer di.Container, opts ...ValidationOptio
 					Type:  fluffycore_wellknown.ClaimTypeSub,
 					Value: fluffycore_wellknown.AnonymousSubject,
 				})
+				authstate.MarkAnonymous(ctx)
 				return handler(srv, ss)
 			}
 			return err
@@ -554,6 +575,10 @@ func loadKeySet(ctx context.Context, jwksURL string, gate *jwksRefreshGate) (jwx
 	}
 	if !gate.last.IsZero() && time.Since(gate.last) < time.Duration(_minJWKSRefreshInterval.Load()) {
 		return nil, fmt.Errorf("the keys at %s are not available (the last attempt to fetch them failed)", jwksURL)
+	}
+	// See keySetForKid: a cancelled caller must not stamp the gate.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	gate.last = time.Now()
 	return refreshJWKS(ctx, jwksURL, "first load")

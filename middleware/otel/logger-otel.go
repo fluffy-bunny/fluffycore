@@ -8,6 +8,7 @@ import (
 	fluffycore_wellknown "github.com/fluffy-bunny/fluffycore/wellknown"
 	metautils "github.com/grpc-ecosystem/go-grpc-middleware/util/metautils"
 	zerolog "github.com/rs/zerolog"
+	log "github.com/rs/zerolog/log"
 	otel "go.opentelemetry.io/otel"
 	attribute "go.opentelemetry.io/otel/attribute"
 	propagation "go.opentelemetry.io/otel/propagation"
@@ -85,22 +86,35 @@ func EnsureOpenTelemetryUnaryServerInterceptor(opt ...TraceOption) grpc.UnarySer
 		newSpanID := fluffycore_utils.GenerateUniqueID()
 		md[fluffycore_wellknown.XSpanName] = []string{newSpanID}
 		loggerMap[fluffycore_wellknown.LogSpanName] = newSpanID
-		log := zerolog.Ctx(ctx)
-		log.UpdateContext(func(c zerolog.Context) zerolog.Context {
-			for k, v := range loggerMap {
-				c = c.Str(k, v)
-			}
-			return c
-		})
-		// Return the cleansed metadata context
-		ctx = md.ToIncoming(ctx)
+		// Return the cleansed metadata context, carrying a per-request child logger.
+		ctx = withLoggerFields(md.ToIncoming(ctx), loggerMap)
 
 		md2 := metadata.Pairs(
 			fluffycore_wellknown.XRequestID, requestID,
 			fluffycore_wellknown.XCorrelationIDName, correlationID)
-		grpc.SendHeader(ctx, md2)
+		// SetHeader, not SendHeader: SendHeader flushes the headers now, after which the
+		// handler's own grpc.SetHeader calls fail. SetHeader merges and sends with the response.
+		_ = grpc.SetHeader(ctx, md2)
 		return handler(ctx, req)
 	}
+}
+
+// withLoggerFields returns ctx carrying a logger with fields added: a child of the logger
+// already on ctx, or of the global logger when there is none. This interceptor used to call
+// zerolog.Ctx(ctx).UpdateContext, which mutates the logger in place: when ctx carries no
+// logger but zerolog.DefaultContextLogger is set, that is a logger shared by every request,
+// so its fields grew without bound and concurrent requests raced on it. (Same helper as
+// middleware/correlation's.)
+func withLoggerFields(ctx context.Context, fields map[string]string) context.Context {
+	base := log.Logger
+	if l := zerolog.Ctx(ctx); l.GetLevel() != zerolog.Disabled {
+		base = *l
+	}
+	c := base.With()
+	for k, v := range fields {
+		c = c.Str(k, v)
+	}
+	return c.Logger().WithContext(ctx)
 }
 
 // extract the route name.
