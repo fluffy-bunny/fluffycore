@@ -81,6 +81,8 @@ func TestValidator_UsesItsOwnJWKSURL(t *testing.T) {
 	})
 	_validatorsOnce = sync.Once{}
 	_validators = nil
+	freshJWKSURL(t, idpA.jwksURL())
+	freshJWKSURL(t, idpB.jwksURL())
 
 	bA := di.Builder()
 	fluffycore_services_common.AddCommonServices(bA)
@@ -119,9 +121,10 @@ func callWithTokenCtx(ctx context.Context, interceptor grpc.UnaryServerIntercept
 // A request whose context is cancelled must not use up the refresh gate without a fetch
 // happening, or a genuine key rollover is refused for the whole interval. (With jwkfetch
 // v4.0.4 a pre-cancelled ctx already fails in the cache lookup before reaching the gate, so
-// this guards the end-to-end outcome; the ctx.Err() check in keySetForKid/loadKeySet covers a
-// cancellation that lands between the lookup and the stamp, and
-// TestRefreshJWKS_DetachedFromCallerCancellation covers the fetch itself.)
+// this guards the end-to-end outcome and would still pass if the ctx.Err() check in
+// keySetForKid/loadKeySet were removed; that check covers a cancellation that lands between
+// the lookup and the stamp, and TestRefreshJWKS_DetachedFromCallerCancellation covers the
+// fetch itself.)
 func TestJWKS_CancelledRequestDoesNotStampTheRefreshGate(t *testing.T) {
 	idp := newFakeIdP(t)
 	oldKey := newSigningKey(t, "old")
@@ -131,6 +134,9 @@ func TestJWKS_CancelledRequestDoesNotStampTheRefreshGate(t *testing.T) {
 	reached, err := callWithToken(interceptor, signedToken(t, idp.issuer(), oldKey))
 	require.NoError(t, err)
 	require.True(t, reached)
+	// Start from a gate that allows a refresh, whichever first-load path ran; otherwise the
+	// last call could be refused by the first load's stamp rather than the cancelled request's.
+	expireRefreshGate(t, idp.jwksURL())
 
 	newKey := newSigningKey(t, "new")
 	idp.publish(t, newKey)

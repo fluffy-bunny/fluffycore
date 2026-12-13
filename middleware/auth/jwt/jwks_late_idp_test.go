@@ -46,6 +46,7 @@ func newLateIdP(t *testing.T, minRefresh time.Duration) *lateIdP {
 	_validators = nil
 
 	jwksURL := "http://" + addr + "/jwks"
+	freshJWKSURL(t, jwksURL)
 	b := di.Builder()
 	fluffycore_services_common.AddCommonServices(b)
 	AddValidators(b, &fluffycore_contracts_middleware_auth_jwt.IssuerConfigs{IssuerConfigs: []*fluffycore_contracts_middleware_auth_jwt.IssuerConfig{
