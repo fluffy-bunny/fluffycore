@@ -40,7 +40,17 @@ func NewOTELContainer() *OTELContainer {
 	obj := &OTELContainer{}
 	return obj
 }
+
+// otelShutdownTimeout bounds Stop: flushing to an unreachable collector used to block
+// shutdown forever because the caller's context had no deadline. A var so tests can shorten it.
+var otelShutdownTimeout = 10 * time.Second
+
 func (s *OTELContainer) GetOTELResource(ctx context.Context) *otel_sdk_resource.Resource {
+	if s.Config == nil {
+		// Every other method treats a nil Config as "not configured"; this one used to
+		// dereference it and panic.
+		return otel_sdk_resource.NewWithAttributes(semconv.SchemaURL)
+	}
 	rr := otel_sdk_resource.NewWithAttributes(
 		semconv.SchemaURL,
 		semconv.ServiceNameKey.String(s.Config.ServiceName),
@@ -82,9 +92,14 @@ func (s *OTELContainer) Start(ctx context.Context) error {
 
 func (s *OTELContainer) Stop(ctx context.Context) error {
 	log := zerolog.Ctx(ctx).With().Str("method", "OTELContainer.Stop").Logger()
+	// Bound the final flushes: an unreachable collector must not hang process shutdown.
+	ctx, cancel := context.WithTimeout(ctx, otelShutdownTimeout)
+	defer cancel()
 	if s.TracerProvider != nil {
 		log.Info().Msg("Shutting down OTEL TracerProvider")
-		s.TracerProvider.Shutdown(ctx)
+		if err := s.TracerProvider.Shutdown(ctx); err != nil {
+			log.Error().Err(err).Msg("TracerProvider shutdown")
+		}
 	}
 	switch {
 	case s.MeterProvider != nil:

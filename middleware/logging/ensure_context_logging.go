@@ -72,6 +72,11 @@ func EnsureContextLoggingUnaryServerInterceptor() grpc.UnaryServerInterceptor {
 		logger := baseLogger(ctx).With().Caller().Logger()
 
 		scopedContainer := middleware_dicontext.GetRequestContainer(ctx)
+		if scopedContainer == nil {
+			// di.Get on a nil container panics. This interceptor needs dicontext to run first.
+			logger.Error().Msg("no request-scoped container (is dicontext registered before the logging interceptor?)")
+			return nil, status.Error(codes.Internal, "logging unavailable")
+		}
 		propertyBag := di.Get[fluffycore_contracts_propertybag.IRequestContextLoggingPropertyBag](scopedContainer)
 
 		// Resolved on the first request and reused (it is configuration): it used to be looked

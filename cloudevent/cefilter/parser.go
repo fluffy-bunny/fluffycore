@@ -22,6 +22,12 @@ import (
 //	         | ident   "="    string
 //	         | ident   "!="   string
 func Parse(expr string) (Predicate, error) {
+	// The parser is recursive descent; without bounds a huge or deeply nested expression
+	// (thousands of "(" or "NOT NOT ...") could exhaust the goroutine stack, which is fatal
+	// and cannot be recovered.
+	if len(expr) > MaxExpressionLength {
+		return nil, fmt.Errorf("filter expression is %d bytes, longer than the maximum of %d", len(expr), MaxExpressionLength)
+	}
 	tokens, err := lex(expr)
 	if err != nil {
 		return nil, err
@@ -41,10 +47,31 @@ func Parse(expr string) (Predicate, error) {
 // Recursive descent parser
 // -------------------------------------------------------------------------
 
+// Limits Parse enforces on a filter expression.
+const (
+	// MaxExpressionLength is the longest expression Parse accepts, in bytes.
+	MaxExpressionLength = 64 * 1024
+	// MaxNestingDepth is the deepest nesting of "(" and NOT Parse accepts.
+	MaxNestingDepth = 256
+)
+
 type parser struct {
 	tokens []token
 	pos    int
+	depth  int
 }
+
+// enter records one more level of nesting at t, failing past MaxNestingDepth.
+// Callers defer p.leave() when it succeeds.
+func (p *parser) enter(t token) error {
+	if p.depth >= MaxNestingDepth {
+		return fmt.Errorf("filter expression nests deeper than %d levels at position %d", MaxNestingDepth, t.pos)
+	}
+	p.depth++
+	return nil
+}
+
+func (p *parser) leave() { p.depth-- }
 
 func (p *parser) peek() token {
 	if p.pos < len(p.tokens) {
@@ -108,7 +135,10 @@ func (p *parser) parseAnd() (Predicate, error) {
 // not_expr = NOT not_expr | primary
 func (p *parser) parseNot() (Predicate, error) {
 	if p.peek().kind == tokNot {
-		p.consume()
+		if err := p.enter(p.consume()); err != nil {
+			return nil, err
+		}
+		defer p.leave()
 		inner, err := p.parseNot()
 		if err != nil {
 			return nil, err
@@ -129,7 +159,10 @@ func (p *parser) parsePrimary() (Predicate, error) {
 	switch p.peek().kind {
 
 	case tokLParen:
-		p.consume()
+		if err := p.enter(p.consume()); err != nil {
+			return nil, err
+		}
+		defer p.leave()
 		inner, err := p.parseOr()
 		if err != nil {
 			return nil, err

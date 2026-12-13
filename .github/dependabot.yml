@@ -1,20 +1,74 @@
 version: 2
 updates:
-- package-ecosystem: github-actions
-  directory: /
-  labels:
-    - dependencies
-  open-pull-requests-limit: 99
-  schedule:
-    interval: daily
-  commit-message:
-    prefix: "fix: "  # Prefix all commit messages with "fix: "
-- package-ecosystem: gomod
-  directory: "/"
-  labels:
-    - dependencies
-  schedule:
-    interval: daily
-  open-pull-requests-limit: 99
-  commit-message:
-    prefix: "fix: "  # Prefix all commit messages with "fix: "
+  - package-ecosystem: github-actions
+    directory: /
+    labels:
+      - dependencies
+    open-pull-requests-limit: 10
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "fix: " # Prefix all commit messages with "fix: "
+    groups:
+      # One pull request for all action bumps instead of one per action.
+      actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: gomod
+    directory: "/"
+    labels:
+      - dependencies
+    schedule:
+      interval: daily
+    open-pull-requests-limit: 20
+    commit-message:
+      prefix: "fix: " # Prefix all commit messages with "fix: "
+    groups:
+      # Every security fix (direct or indirect) arrives as one pull request in the "security"
+      # group. The dependabot-automerge job in workflows/go.yml merges this group once the build
+      # passes, so do not rename it without changing that job.
+      # Needs "Dependabot security updates" enabled in the repository settings.
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+      # Module families that only build when they move together. Ungrouped, each module got its
+      # own pull request and none of them could pass on its own.
+      opentelemetry:
+        applies-to: version-updates
+        patterns:
+          - "go.opentelemetry.io/*"
+      grpc-protobuf:
+        applies-to: version-updates
+        patterns:
+          - "google.golang.org/*"
+          - "github.com/grpc-ecosystem/*"
+      golang-x:
+        applies-to: version-updates
+        patterns:
+          - "golang.org/x/*"
+      datadog:
+        applies-to: version-updates
+        patterns:
+          - "github.com/DataDog/*"
+          - "gopkg.in/DataDog/*"
+      jwx:
+        applies-to: version-updates
+        patterns:
+          - "github.com/lestrrat-go/*"
+          - "github.com/jwx-go/*"
+      gocache:
+        applies-to: version-updates
+        patterns:
+          - "github.com/eko/gocache/*"
+
+  # Base images in build/Dockerfile.
+  - package-ecosystem: docker
+    directory: /build
+    labels:
+      - dependencies
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "fix: " # Prefix all commit messages with "fix: "

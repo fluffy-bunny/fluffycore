@@ -1,12 +1,3 @@
-FROM alpine:latest AS stage1
-
-RUN apk add -U --no-cache ca-certificates
-
-RUN apk add bash curl && \
-  curl -fSsL https://raw.githubusercontent.com/vishnubob/wait-for-it/master/wait-for-it.sh -o /wait-for-it.sh && \
-  chmod +x /wait-for-it.sh && \
-  apk del curl
-
 FROM golang:1.27 AS build
 
 #!!!DO NOT REMOVE THE BELOW 3 LINES!!! Needed for github action to work
@@ -30,13 +21,18 @@ RUN --mount=type=ssh go mod download
 # Add remaining code
 COPY . .
 
-ARG location=github.com/fluffy-bunny/fluffycore/example/server
+# The package holding the version/commit/date variables the -X flags below set
+# (example/internal/version). It used to name example/server, which has no such
+# variables, so every image reported "dev-build".
+ARG location=github.com/fluffy-bunny/fluffycore/example/internal/version
 ARG commit=AFFE
 ARG version=0.0.0
 ARG date=19700101
 ARG BINARY=server
 ENV BINARY=${BINARY}
 
+# Set by buildx per platform; must be declared to be visible in this stage.
+ARG TARGETARCH
 ENV GOOS=linux
 ENV GOARCH=${TARGETARCH}
 ENV CGO_ENABLED=0
@@ -53,10 +49,14 @@ LABEL description="fluffycore example"
 ARG BINARY=server
 ENV BINARY=${BINARY}
 
+# Run as an unprivileged user, not root.
+RUN addgroup -S -g 10001 app && adduser -S -D -H -u 10001 -G app app
+
 WORKDIR /app
 COPY --from=build /build/${BINARY} ./
 
 ENV PATH=/app:${PATH}
 
+USER 10001:10001
 
 ENTRYPOINT ["/app/server"]

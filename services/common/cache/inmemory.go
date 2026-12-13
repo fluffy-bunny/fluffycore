@@ -81,6 +81,14 @@ func (s *service) Close() error {
 	return s.ttlCache.Close()
 }
 
+// Dispose is called by the DI container when it is disposed (the singleton used to be
+// left running: ttlcache's expiry goroutine leaked with every container). It is safe to
+// call more than once and after Close; ttlcache reports the repeat as ErrClosed, which is
+// deliberately ignored here.
+func (s *service) Dispose() {
+	_ = s.ttlCache.Close()
+}
+
 func (s *service) Purge() error {
 	return s.ttlCache.Purge()
 }

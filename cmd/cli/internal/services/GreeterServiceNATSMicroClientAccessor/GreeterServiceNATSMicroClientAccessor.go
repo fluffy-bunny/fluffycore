@@ -8,6 +8,7 @@ import (
 	fluffycore_nats_client "github.com/fluffy-bunny/fluffycore/nats/client"
 	proto_helloworld "github.com/fluffy-bunny/fluffycore/proto/helloworld"
 	nats "github.com/nats-io/nats.go"
+	"github.com/rs/zerolog/log"
 )
 
 type (
@@ -38,6 +39,8 @@ func (s *service) GetGreeterNATSMicroClient() proto_helloworld.GreeterClient {
 			fluffycore_nats_client.WithNATSClientConn(s.conn),
 		)
 		if err != nil {
+			// The interface has no error return; callers must nil-check the result.
+			log.Error().Err(err).Msg("GetGreeterNATSMicroClient: NewGreeterNATSMicroClient failed")
 			return nil
 		}
 		s.greeterClient = greeterClient

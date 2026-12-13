@@ -118,6 +118,9 @@ func Encrypt(pkcs8DER []byte, password string) (*pem.Block, error) {
 // PBES2 with PBKDF2 (HMAC-SHA256, or the RFC 8018 default HMAC-SHA1) and AES-256-CBC, and
 // returns an error -- never panics -- on malformed input or a wrong password.
 func Decrypt(block *pem.Block, password string) ([]byte, error) {
+	if block == nil {
+		return nil, errors.New("pkcs8enc: nil PEM block")
+	}
 	if block.Type != PEMType {
 		return nil, fmt.Errorf("pkcs8enc: PEM type %q, want %q", block.Type, PEMType)
 	}

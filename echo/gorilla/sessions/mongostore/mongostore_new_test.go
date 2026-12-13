@@ -73,3 +73,23 @@ func TestNewMongoStore_HardenedDefaults(t *testing.T) {
 	require.True(t, m.Options.HttpOnly)
 	require.Equal(t, http.SameSiteLaxMode, m.Options.SameSite)
 }
+
+// Logging out a session whose document is already gone: loadExisting resets the ID to "", and
+// Save used to fail in delete with ErrInvalidId before writing the expiring cookie, so the
+// client kept the cookie.
+func TestSave_LogoutOfGoneSession_ExpiresCookie(t *testing.T) {
+	m := newTestStore(t, func(*sessions.Session) error { return status.Error(codes.NotFound, "not found") })
+	r := requestWithSessionID(t, m, "sess", NewId())
+	s, err := m.New(r, "sess")
+	require.NoError(t, err)
+	require.Empty(t, s.ID)
+
+	s.Options.MaxAge = -1
+	rec := httptest.NewRecorder()
+	require.NoError(t, m.Save(r, rec, s))
+	cookies := rec.Result().Cookies()
+	require.Len(t, cookies, 1)
+	require.Equal(t, "sess", cookies[0].Name)
+	require.Empty(t, cookies[0].Value)
+	require.Negative(t, cookies[0].MaxAge)
+}

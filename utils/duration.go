@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -23,6 +24,12 @@ func (d *Duration) UnmarshalText(b []byte) error {
 }
 
 func (d *Duration) UnmarshalJSON(b []byte) error {
+	// JSON null means "not set": treat it as zero rather than failing with
+	// `invalid duration ""` (json.Unmarshal of null into a string yields "").
+	if string(bytes.TrimSpace(b)) == "null" {
+		*d = 0
+		return nil
+	}
 	// Try string form first: "5m", "24h", "60s" …
 	var s string
 	if err := json.Unmarshal(b, &s); err == nil {

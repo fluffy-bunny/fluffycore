@@ -7,6 +7,16 @@ import (
 	"google.golang.org/protobuf/compiler/protogen"
 )
 
+// protoPackagePrefix returns "<package>." for a .proto with a package and "" for one
+// without (the gRPC full method name is then "/Service/Method"). It used to dereference
+// the *string directly, which panicked the plugin on a .proto with no package.
+func protoPackagePrefix(fd interface{ GetPackage() string }) string {
+	if pkg := fd.GetPackage(); pkg != "" {
+		return pkg + "."
+	}
+	return ""
+}
+
 const (
 	sync_package               = protogen.GoImportPath("sync")
 	context_package            = protogen.GoImportPath("context")
@@ -347,14 +357,14 @@ func (s *serviceGenContext) genService() {
 
 	for _, method := range service.Methods {
 		serverType := method.Parent.GoName
-		key := "/" + *proto.Package + "." + serverType + "/" + method.GoName
+		key := "/" + protoPackagePrefix(proto) + serverType + "/" + method.GoName
 		methodGenCtx := newMethodGenContext(s.uniqueRunID, method, gen, file, g, service)
 		s.MethodMapGenCtx[key] = methodGenCtx
 	}
 	// Client method implementations.
 	for _, method := range service.Methods {
 		serverType := method.Parent.GoName
-		key := "/" + *proto.Package + "." + serverType + "/" + method.GoName
+		key := "/" + protoPackagePrefix(proto) + serverType + "/" + method.GoName
 		methodGenCtx := s.MethodMapGenCtx[key]
 		methodGenCtx.genServerMethodShim()
 	}

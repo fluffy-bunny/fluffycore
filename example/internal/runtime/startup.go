@@ -84,14 +84,15 @@ func (s *startup) ConfigureServices(ctx context.Context, builder di.ContainerBui
 	s.FluffyCoreOTELStartup.SetConfig(config.OTELConfig)
 	// add grpcclient factory that is config aware.  Will make sure that you get one that has otel tracing if enabled.
 
+	// Default DDConfig before reading it: it used to be dereferenced one line too early.
+	if config.DDConfig == nil {
+		config.DDConfig = &fluffycore_contracts_ddprofiler.Config{}
+	}
 	fluffycore_services_GRPCClientFactory.AddSingletonIGRPCClientFactory(builder,
 		&fluffycore_contracts_GRPCClientFactory.GRPCClientConfig{
 			OTELTracingEnabled:    config.OTELConfig.TracingConfig.Enabled,
 			DataDogTracingEnabled: config.DDConfig.TracingEnabled,
 		})
-	if config.DDConfig == nil {
-		config.DDConfig = &fluffycore_contracts_ddprofiler.Config{}
-	}
 	config.DDConfig.ApplicationEnvironment = config.ApplicationEnvironment
 	config.DDConfig.ServiceName = config.ApplicationName
 	config.DDConfig.Version = internal_version.Version()
@@ -103,15 +104,11 @@ func (s *startup) ConfigureServices(ctx context.Context, builder di.ContainerBui
 	services_greeter.AddGreeterService(builder)
 	services_somedisposable.AddScopedSomeDisposable(builder)
 	services_mystream.AddMyStreamService(builder)
-	issuerConfigs := &fluffycore_contracts_middleware_auth_jwt.IssuerConfigs{}
-	for idx := range s.config.JWTValidators.Issuers {
-		issuerConfigs.IssuerConfigs = append(issuerConfigs.IssuerConfigs,
-			&fluffycore_contracts_middleware_auth_jwt.IssuerConfig{
-				OAuth2Config: &fluffycore_contracts_middleware_auth_jwt.OAuth2Config{
-					Issuer:  s.config.JWTValidators.Issuers[idx],
-					JWKSUrl: s.config.JWTValidators.JWKSURLS[idx],
-				},
-			})
+	issuerConfigs, err := buildIssuerConfigs(s.config.JWTValidators.Issuers, s.config.JWTValidators.JWKSURLS)
+	if err != nil {
+		// ConfigureServices cannot return an error; fail startup (as the redaction above does)
+		// rather than run without the configured validators.
+		panic(err)
 	}
 	fluffycore_middleware_auth_jwt.AddValidators(builder, issuerConfigs)
 
@@ -120,6 +117,35 @@ func (s *startup) ConfigureServices(ctx context.Context, builder di.ContainerBui
 	if config.NATSEnabled {
 		fluffycore_nats_micro_service.AddNatsMicroConfig(builder, config.NATSMicroConfig)
 	}
+}
+
+// buildIssuerConfigs pairs each issuer with the JWKS URL at the same index. A missing URL
+// used to index past the end of JWKSURLS and panic with a bare "index out of range".
+func buildIssuerConfigs(issuers, jwksURLs []string) (*fluffycore_contracts_middleware_auth_jwt.IssuerConfigs, error) {
+	if len(issuers) != len(jwksURLs) {
+		return nil, fmt.Errorf("jwtValidators: %d issuers but %d jwksUrls; each issuer needs the JWKS URL at the same index",
+			len(issuers), len(jwksURLs))
+	}
+	issuerConfigs := &fluffycore_contracts_middleware_auth_jwt.IssuerConfigs{}
+	for idx := range issuers {
+		issuerConfigs.IssuerConfigs = append(issuerConfigs.IssuerConfigs,
+			&fluffycore_contracts_middleware_auth_jwt.IssuerConfig{
+				OAuth2Config: &fluffycore_contracts_middleware_auth_jwt.OAuth2Config{
+					Issuer:  issuers[idx],
+					JWKSUrl: jwksURLs[idx],
+				},
+			})
+	}
+	return issuerConfigs, nil
+}
+
+// clientIDs returns just the ids of clients, for logging without their secrets.
+func clientIDs(clients []mocks_contracts_oauth2.Client) []string {
+	ids := make([]string, 0, len(clients))
+	for _, c := range clients {
+		ids = append(ids, c.ClientID)
+	}
+	return ids
 }
 
 type taskTracker struct {
@@ -170,7 +196,8 @@ func (s *startup) OnPreServerStartup(ctx context.Context) error {
 		return err
 	}
 
-	log.Info().Interface("clients", clients).Msg("clients")
+	// Log ids only: the client records carry client_secret.
+	log.Info().Strs("clientIDs", clientIDs(clients)).Msg("clients")
 	s.mockOAuth2Server = mocks_oauth2_echo.NewOAuth2TestServer(&mocks_contracts_oauth2.MockOAuth2Config{
 		Clients: clients,
 	})
@@ -203,10 +230,15 @@ func (s *startup) OnPreServerStartup(ctx context.Context) error {
 // OnPreServerShutdown ...
 func (s *startup) OnPreServerShutdown(ctx context.Context) {
 	log := zerolog.Ctx(ctx).With().Str("method", "OnPreServerShutdown").Logger()
-	log.Info().Msg("mockOAuth2Server shutting down")
-	s.mockOAuth2Server.Shutdown(ctx)
-	s.mockOAuth2ServerFuture.Join()
-	log.Info().Msg("mockOAuth2Server shutdown complete")
+	// nil when OnPreServerStartup failed or returned before starting it.
+	if s.mockOAuth2Server != nil {
+		log.Info().Msg("mockOAuth2Server shutting down")
+		s.mockOAuth2Server.Shutdown(ctx)
+		if s.mockOAuth2ServerFuture != nil {
+			s.mockOAuth2ServerFuture.Join()
+		}
+		log.Info().Msg("mockOAuth2Server shutdown complete")
+	}
 	if s.ddProfiler != nil { // nil when no profiler is registered
 		log.Info().Msg("Stopping Datadog Tracer and Profiler")
 		s.ddProfiler.Stop(ctx)

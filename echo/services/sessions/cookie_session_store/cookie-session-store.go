@@ -86,11 +86,10 @@ func (s *service) New(r *http.Request, name string) (*gorilla_sessions.Session, 
 
 }
 func (s *service) Get(r *http.Request, name string) (*gorilla_sessions.Session, error) {
-	session, err := s.store.Get(r, name)
-	if err != nil {
-		return nil, err
-	}
-	return session, nil
+	// Return the session together with the error (the gorilla convention): for a cookie the
+	// store cannot decode (rotated key, expired, tampered) it still returns a fresh session,
+	// and the session wrapper recovers with it. Dropping it here made that recovery dead code.
+	return s.store.Get(r, name)
 }
 func (s *service) Save(r *http.Request, w http.ResponseWriter, gs *gorilla_sessions.Session) error {
 	return s.store.Save(r, w, gs)

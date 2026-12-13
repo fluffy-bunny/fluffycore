@@ -44,7 +44,7 @@ func (p *nePred) String() string     { return fmt.Sprintf("%s != %q", p.key, p.v
 
 type likePred struct {
 	key     string
-	pattern string        // original glob, kept for String()
+	pattern string         // original glob, kept for String()
 	rx      *regexp.Regexp // compiled once at parse time
 }
 
@@ -99,7 +99,9 @@ func (p *notPred) String() string     { return fmt.Sprintf("NOT %s", p.inner) }
 // '*' matches any sequence of characters; '?' matches exactly one character.
 func globToRegexp(pattern string) (*regexp.Regexp, error) {
 	var sb strings.Builder
-	sb.WriteString(`\A`) // anchor start
+	// (?s): '*' and '?' must also match '\n'. Without it a value containing a newline did
+	// not match, so it slipped past a `NOT x LIKE "..."` rule.
+	sb.WriteString(`(?s)\A`) // anchor start
 	for _, ch := range pattern {
 		switch ch {
 		case '*':

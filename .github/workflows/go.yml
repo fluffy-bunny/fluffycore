@@ -35,9 +35,17 @@ env:
   IMAGE_NAME: "ghstahl/fluffycore-example"
   BASE_VERSION: "1.0.0"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+# Least privilege by default; jobs that need more ask for it below.
+permissions:
+  contents: read
+
 jobs:
   pre_flight:
     runs-on: ubuntu-latest
+    # github-tag-action pushes the new version tag.
+    permissions:
+      contents: write
 
     outputs:
       new_tag: ${{ steps.tag_version.outputs.new_tag }}
@@ -115,16 +123,18 @@ jobs:
         uses: docker/setup-buildx-action@v4
 
       - name: Inspect builder
+        env:
+          BUILDX_NAME: ${{ steps.buildx.outputs.name }}
+          BUILDX_ENDPOINT: ${{ steps.buildx.outputs.endpoint }}
+          BUILDX_STATUS: ${{ steps.buildx.outputs.status }}
+          BUILDX_FLAGS: ${{ steps.buildx.outputs.flags }}
+          BUILDX_PLATFORMS: ${{ steps.buildx.outputs.platforms }}
         run: |
-          echo "Name:      ${{ steps.buildx.outputs.name }}"
-          echo "Endpoint:  ${{ steps.buildx.outputs.endpoint }}"
-          echo "Status:    ${{ steps.buildx.outputs.status }}"
-          echo "Flags:     ${{ steps.buildx.outputs.flags }}"
-          echo "Platforms: ${{ steps.buildx.outputs.platforms }}"
-
-      - name: Get the version
-        id: get_version
-        run: echo ::set-output name=VERSION::$(echo $GITHUB_REF | cut -d / -f 3)
+          echo "Name:      $BUILDX_NAME"
+          echo "Endpoint:  $BUILDX_ENDPOINT"
+          echo "Status:    $BUILDX_STATUS"
+          echo "Flags:     $BUILDX_FLAGS"
+          echo "Platforms: $BUILDX_PLATFORMS"
 
       # Pull requests (from forks and Dependabot) get no secrets: they build the image without
       # logging in or pushing it.
@@ -163,7 +173,42 @@ jobs:
             commit
 
       - name: Image digest docker_build
-        run: echo ${{ steps.docker_build.outputs.digest }}
+        env:
+          IMAGE_DIGEST: ${{ steps.docker_build.outputs.digest }}
+        run: echo "$IMAGE_DIGEST"
+
+  # Merges a Dependabot security pull request once the build, tests and image build above pass.
+  #
+  # Only the "security" group from .github/dependabot.yml qualifies: those are the pull requests
+  # Dependabot opens to fix an advisory, each to the lowest version that fixes it. Version bumps
+  # still wait for a person.
+  #
+  # A merge made with GITHUB_TOKEN does not start a push workflow, so main would get the fix but no
+  # tag and no release. The last step starts this workflow on main by hand to produce them.
+  dependabot-automerge:
+    runs-on: ubuntu-latest
+    needs: [build, build-docker-push-image]
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - name: Read Dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@v3
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge the security update and release it
+        if: steps.meta.outputs.dependency-group == 'security'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -e
+          gh pr merge "$PR_URL" --squash
+          gh workflow run go.yml --repo "$GITHUB_REPOSITORY" --ref main
 
   # Build prebuilt protoc-gen plugins and attach them as GitHub Release assets.
   # Consumers (e.g. mapped/protorepo CI) download these instead of running
@@ -179,15 +224,25 @@ jobs:
     steps:
       - name: Resolve target tag
         id: tag
+        # Inputs go through env, never pasted into the script: a crafted tag input would
+        # otherwise run as shell code with this job's contents:write token.
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          NEW_TAG: ${{ needs.pre_flight.outputs.new_tag }}
         run: |
           set -e
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            TAG="${{ github.event.inputs.tag }}"
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
           else
-            TAG="${{ needs.pre_flight.outputs.new_tag }}"
+            TAG="$NEW_TAG"
           fi
           if [ -z "$TAG" ]; then
             echo "No tag resolved; nothing to release." >&2
+            exit 1
+          fi
+          # bash =~ matches the whole string (grep would accept a multi-line value line by line).
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Refusing to release: tag is not of the form vX.Y.Z." >&2
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"

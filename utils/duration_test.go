@@ -55,7 +55,7 @@ func TestDuration_UnmarshalJSON_Invalid(t *testing.T) {
 	cases := []string{
 		`"notaduration"`,
 		`"5x"`,
-		`null`,
+		// `null` is accepted as zero; see TestDuration_UnmarshalJSON_Null.
 		`{}`,
 		`[]`,
 	}

@@ -76,16 +76,27 @@ func resolveConfig(cfg *fluffycore_contracts_config.CoreConfig) resolvedConfig {
 	return r
 }
 
-// IsMutualTLSEnabled reports whether cfg resolves to mutual TLS -- a client CA
-// bundle configured, whether directly via TLSClientCAFile or derived from
-// TLSCertsDir. Exported so callers (e.g. startup logging) can report the
-// *resolved* state without duplicating -- or, worse, going stale against --
-// the derivation logic in resolveConfig.
+// IsMutualTLSEnabled reports whether cfg resolves to mutual TLS: TLS is enabled
+// (via TLSEnabled or TLSCertsDir) AND the effective client-auth mode actually
+// verifies client certificates against a client CA bundle (configured directly
+// via TLSClientCAFile or derived from TLSCertsDir). It used to report true for
+// any client CA path, even with TLS off or tlsClientAuth=none/request, where no
+// client certificate is ever verified. Exported so callers (e.g. startup
+// logging) can report the *resolved* state without duplicating -- or, worse,
+// going stale against -- the derivation logic in resolveConfig.
 func IsMutualTLSEnabled(cfg *fluffycore_contracts_config.CoreConfig) bool {
 	if cfg == nil {
 		return false
 	}
-	return resolveConfig(cfg).clientCAFile != ""
+	resolved := resolveConfig(cfg)
+	if !resolved.enabled {
+		return false
+	}
+	clientAuth, err := parseClientAuth(resolved.clientAuth, resolved.clientCAFile)
+	if err != nil {
+		return false
+	}
+	return clientAuth == tls.VerifyClientCertIfGiven || clientAuth == tls.RequireAndVerifyClientCert
 }
 
 // LoopbackTrustFile returns the PEM file an in-process client should trust when dialing
@@ -225,14 +236,32 @@ func newReloadingCertificate(certFile, keyFile, clientCAFile string, minCheckInt
 // callers keep serving the last-known-good cert rather than failing every
 // handshake because of a transient read (e.g. mid-write by the
 // secret-injection agent).
+//
+// lastChecked is advanced when a check starts, not only when it succeeds: while
+// a file is missing or a cert/key pair is mismatched, every handshake used to
+// re-stat (and possibly re-load) the files and log an error. Failed checks are
+// now retried at the normal interval, and concurrent handshakes don't all
+// perform the same check.
 func (r *reloadingCertificate) reload(force bool) error {
-	if !force {
+	if force {
+		r.mu.Lock()
+		r.lastChecked = time.Now()
+		r.mu.Unlock()
+	} else {
 		r.mu.RLock()
 		due := time.Since(r.lastChecked) >= r.minCheckInterval
 		r.mu.RUnlock()
 		if !due {
 			return nil
 		}
+		r.mu.Lock()
+		// Re-check under the write lock: another handshake may have claimed this check.
+		if time.Since(r.lastChecked) < r.minCheckInterval {
+			r.mu.Unlock()
+			return nil
+		}
+		r.lastChecked = time.Now()
+		r.mu.Unlock()
 	}
 
 	certInfo, err := os.Stat(r.certFile)
@@ -258,9 +287,6 @@ func (r *reloadingCertificate) reload(force bool) error {
 		(r.clientCAFile == "" || caInfo.ModTime().Equal(r.caModTime))
 	r.mu.RUnlock()
 	if unchanged {
-		r.mu.Lock()
-		r.lastChecked = time.Now()
-		r.mu.Unlock()
 		return nil
 	}
 
@@ -268,6 +294,7 @@ func (r *reloadingCertificate) reload(force bool) error {
 	if err != nil {
 		return fmt.Errorf("servertls: load server key pair: %w", err)
 	}
+	warnIfCertNotCurrentlyValid(r.certFile, &cert, time.Now())
 
 	var pool *x509.CertPool
 	if r.clientCAFile != "" {
@@ -290,7 +317,6 @@ func (r *reloadingCertificate) reload(force bool) error {
 	if caInfo != nil {
 		r.caModTime = caInfo.ModTime()
 	}
-	r.lastChecked = time.Now()
 	r.mu.Unlock()
 
 	if reloaded {
@@ -300,6 +326,50 @@ func (r *reloadingCertificate) reload(force bool) error {
 			Msg("servertls: reloaded server certificate from disk")
 	}
 	return nil
+}
+
+// certValidityProblem returns a description of why leaf is not valid at now
+// (expired or not yet valid), or "" when it is within its validity period.
+func certValidityProblem(leaf *x509.Certificate, now time.Time) string {
+	switch {
+	case leaf == nil:
+		return ""
+	case now.After(leaf.NotAfter):
+		return fmt.Sprintf("certificate expired at %s", leaf.NotAfter.UTC().Format(time.RFC3339))
+	case now.Before(leaf.NotBefore):
+		return fmt.Sprintf("certificate is not valid until %s", leaf.NotBefore.UTC().Format(time.RFC3339))
+	}
+	return ""
+}
+
+// warnIfCertNotCurrentlyValid logs a warning when the loaded server certificate
+// is expired or not yet valid. Reload used to never look at validity, so a
+// stale certificate left on disk was served silently and only showed up as
+// client handshake failures. It deliberately only warns: rejecting the
+// certificate would turn a clock skew or a late rotation into an outage.
+func warnIfCertNotCurrentlyValid(certFile string, cert *tls.Certificate, now time.Time) {
+	if cert == nil {
+		return
+	}
+	leaf := cert.Leaf
+	if leaf == nil {
+		if len(cert.Certificate) == 0 {
+			return
+		}
+		parsed, err := x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			log.Warn().Err(err).Str("certFile", certFile).Msg("servertls: could not parse server certificate to check its validity period")
+			return
+		}
+		leaf = parsed
+	}
+	if problem := certValidityProblem(leaf, now); problem != "" {
+		log.Warn().
+			Str("certFile", certFile).
+			Time("notBefore", leaf.NotBefore).
+			Time("notAfter", leaf.NotAfter).
+			Msg("servertls: " + problem + "; serving it anyway -- clients will likely reject it")
+	}
 }
 
 // GetCertificate implements tls.Config.GetCertificate.

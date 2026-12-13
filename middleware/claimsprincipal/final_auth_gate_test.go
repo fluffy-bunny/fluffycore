@@ -111,3 +111,29 @@ func TestFinalAuthGate(t *testing.T) {
 		}
 	}
 }
+
+// An entry whose ClaimsAST is nil (a non-nil interface over a nil pointer) used to panic in
+// Validate. It must be denied, never allowed, and never panic -- with or without claims.
+func TestFinalAuthGate_NilClaimsASTDenies(t *testing.T) {
+	write := claimsprincipalContracts.Claim{Type: "permissions", Value: "write"}
+	var nilEntry *services_claimsprincipal.EntryPointConfig
+	maps := map[string]map[string]claimsprincipalContracts.IEntryPointConfig{
+		"nil ClaimsAST":   {protectedMethod: &services_claimsprincipal.EntryPointConfig{FullMethodName: protectedMethod}},
+		"typed-nil entry": {protectedMethod: nilEntry},
+	}
+	for _, g := range gates {
+		for name, m := range maps {
+			for _, zeroTrust := range []bool{true, false} {
+				t.Run(g.name+"/"+name, func(t *testing.T) {
+					var reached bool
+					var err error
+					require.NotPanics(t, func() {
+						reached, err = g.call(requestCtx(t, write), protectedMethod, m, zeroTrust)
+					})
+					require.Equal(t, codes.PermissionDenied, status.Code(err))
+					require.False(t, reached)
+				})
+			}
+		}
+	}
+}
